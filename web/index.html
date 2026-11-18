@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="id">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="light dark" />
+    <script>
+      try {
+        var saved = localStorage.getItem("heroui-theme");
+        var meta = document.querySelector('meta[name="color-scheme"]');
+        if (saved === "dark" || saved === "light") {
+          if (meta) meta.setAttribute("content", saved);
+          document.documentElement.classList.add(saved);
+          document.documentElement.setAttribute("data-theme", saved);
+        } else if (meta) {
+          meta.setAttribute("content", "light dark");
+        }
+      } catch (e) {}
+    </script>
+    <title>IoT Smart CCTV — Monitoring &amp; Kendali</title>
+  </head>
+  <body class="bg-background text-foreground antialiased selection:bg-foreground/15">
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

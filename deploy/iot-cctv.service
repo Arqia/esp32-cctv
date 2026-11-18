@@ -1,0 +1,22 @@
+[Unit]
+Description=IoT Smart CCTV Backend & Cloudflare Quick Tunnel
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/farrel/iot-cctv/server
+Environment=IOT_CCTV_DIR=/home/farrel/iot-cctv
+Environment=PATH=/home/farrel/iot-cctv/server/.venv/bin:/home/farrel/iot-cctv/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/home/farrel/iot-cctv/server/.venv/bin/python /home/farrel/iot-cctv/server/run_with_tunnel.py
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ReadWritePaths=/home/farrel/iot-cctv/data /home/farrel/iot-cctv/secrets /home/farrel/iot-cctv/models
+MemoryHigh=512M
+MemoryMax=768M
+
+[Install]
+WantedBy=default.target
