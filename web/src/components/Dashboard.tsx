@@ -214,7 +214,7 @@ export function Dashboard({ onLogout }: DashboardProps) {
                     <VideoOff aria-hidden="true" className="size-8" />
                     <p className="text-sm font-medium text-foreground">Menunggu Stream ESP32-CAM</p>
                     <p className="max-w-xs text-xs">
-                      Kamera akan tampil otomatis setelah ESP32-CAM terhubung ke WebSocket tunnel.
+                      Kamera akan tampil otomatis setelah ESP32-CAM mengirim stream UDP.
                     </p>
                   </div>
                 )}
@@ -364,7 +364,7 @@ export function Dashboard({ onLogout }: DashboardProps) {
 
               {status.tunnelUrl ? (
                 <p className="truncate rounded-md border border-border bg-surface-secondary px-2.5 py-1.5 text-xs text-muted">
-                  Tunnel: {status.tunnelUrl}
+                  Endpoint: {status.tunnelUrl}
                 </p>
               ) : null}
             </Card.Content>

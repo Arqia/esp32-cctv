@@ -3,7 +3,7 @@
 Dokumen ini berisi rangkuman lengkap keputusan arsitektur perangkat keras, firmware mikrokontroler, integrasi server `fvault`, progres *onboarding* perangkat yang sudah lolos uji, serta panduan langkah perakitan dan pengujian lanjutan.
 
 - **Konteks Proyek:** Tugas Akhir Mata Kuliah Mikroprosesor dan Mikrokontroler (Penekanan pada IoT, *Edge-to-Server Computer Vision*, dan Kendali Aktuator).
-- **Status Saat Ini:** Tahap A (Onboarding + `UART`) & **Tahap B (Firmware Stage 1, Backend `fvault`, Web Dashboard HeroUI v3)** sudah diimplementasikan dan lolos build/test lokal $\rightarrow$ **Siap isi kredensial (`secrets.h` + `config.json`), flash firmware, & deploy ke `fvault`**.
+- **Status Saat Ini:** Tahap A (Onboarding + `UART`), Tahap B (Firmware Stage 1, Backend `fvault`, Web Dashboard HeroUI v3), dan **Migrasi Transport Cara 2 (`WireGuard wg0 + chunked HMAC-UDP VGA 640×480 DRAM` + Dashboard Tailscale)** sudah terverifikasi live di LAN maupun WAN (hotspot seluler via `IPv4 Port Mapping 51820/udp`).
 
 ---
 
@@ -24,7 +24,7 @@ Sistem menggunakan arsitektur **2 mikrokontroler terpisah** untuk memisahkan beb
 
 | Sumber (ESP32-D / Adaptor $5\text{V}$) | Pin ESP32-D | Tujuan (ESP32-CAM / Servo) | Pin Tujuan | Fungsi |
 |---|---|---|---|---|
-| **ESP32-D `UART2 TX`** | `GPIO 17` (`TX2`) | **ESP32-CAM `UART1 RX`** | `GPIO 15` | Kirim URL Tunnel (`*.trycloudflare.com`) & perintah Flash LED (`GPIO 4`) ke ESP32-CAM |
+| **ESP32-D `UART2 TX`** | `GPIO 17` (`TX2`) | **ESP32-CAM `UART1 RX`** | `GPIO 15` | Kirim update endpoint WireGuard (`wg://<wan_ip>:51820`) & perintah Flash LED (`GPIO 4`) ke ESP32-CAM |
 | **ESP32-D `UART2 RX`** | `GPIO 16` (`RX2`) | **ESP32-CAM `UART1 TX`** | `GPIO 14` | Terima deviasi koordinat gerakan `(dx, dy)` / heartbeat `CAM_OK` dari ESP32-CAM |
 | **ESP32-D PWM Channel 0** | `GPIO 18` | **Servo Pan (Horizontal)** | Kabel Sinyal (Oranye/Kuning) | Sinyal PWM $50\text{ Hz}$ (batas mekanik aman $20^\circ\text{--}160^\circ$) |
 | **ESP32-D PWM Channel 1** | `GPIO 19` | **Servo Tilt (Vertikal)** | Kabel Sinyal (Oranye/Kuning) | Sinyal PWM $50\text{ Hz}$ (batas mekanik aman $35^\circ\text{--}135^\circ$) |
@@ -35,24 +35,24 @@ Sistem menggunakan arsitektur **2 mikrokontroler terpisah** untuk memisahkan beb
 > **Catatan Pin Aman ESP32-D:** Pin `GPIO 16, 17, 18, 19` bebas dari pin *strapping* (`GPIO 0, 2, 12, 15`), bebas dari SPI Flash internal (`GPIO 6–11`), dan bukan pin *input-only* (`GPIO 34–39`).
 
 ### 1.3 Pembagian Tugas Computer Vision & Redaman Servo
-1. **Format Kamera Dikunci Permanen:** Sensor OV2640 dikunci pada mode kompresi `JPEG` resolusi **QVGA ($320 \times 240$)**. Tidak melakukan *switching* register format kamera saat *runtime* untuk menghindari *frame freeze* $300\text{--}500\text{ ms}$.
+1. **Format Kamera & Buffer DRAM:** Sensor OV2640 memakai `JPEG` **`VGA (640×480)`** dengan **`CAMERA_FB_IN_DRAM`** (`fb_count = 1`, `xclk_freq_hz = 15000000`, `jpeg_quality = 20`) dan fallback otomatis (`HVGA 480×320 -> CIF 400×296 -> QVGA 320×240`) bila DRAM gagal dialokasikan. `CAMERA_FB_IN_PSRAM` tidak dipakai karena memicu *packet loss* Wi-Fi tinggi pada board target.
 2. **Stage 1 — *Edge Motion Centroid* (Di ESP32-CAM):**
-   - Mengekstrak *downscaled grayscale* dari frame lokal untuk menghitung perubahan piksel (*Frame Differencing / Motion Centroid*) dengan kecepatan $\sim 12\text{--}15\text{ FPS}$.
+   - Mengekstrak *downscaled grayscale* (`JPG_SCALE_8X`, grid dinamis hingga $80\times60$ untuk `VGA`) untuk menghitung perubahan piksel (*Frame Differencing / Motion Centroid*) pada $\sim 9{,}4\text{ FPS}$.
    - Mengirimkan deviasi titik tengah objek bergerak `(dx, dy)` via kabel UART ke ESP32-D.
 3. **Proteksi Osilasi Kamera (*Self-Motion Blanking*) & Batas Mekanik (Di ESP32-D):**
    - **Deadzone Tengah $\pm 15\%$:** Servo tidak bergerak jika objek sudah berada di area tengah frame.
    - **Settling Cooldown $\sim 200\text{ ms}$:** Setiap kali servo bergerak, pergeseran latar belakang selama $200\text{ ms}$ diabaikan agar gerakan kamera sendiri tidak memicu *infinite loop* deteksi gerakan.
    - **Batas Sudut Mekanik:** Pan dikunci pada **$20^\circ\text{--}160^\circ$** dan Tilt pada **$35^\circ\text{--}135^\circ$** agar kabel ESP32-CAM tidak tertarik dan servo tidak mengalami *stall current*.
 4. **Stage 2 — *Face Detection & Recognition* (Di Home Server `fvault`):**
-   - Server menerima *stream* `JPEG` dari ESP32-CAM dan menjalankan deteksi (**YuNet**) + pengenalan wajah (**SFace**) pada **setiap frame penuh ($12\text{--}15\text{ FPS}$)** untuk mengklasifikasikan **Penghuni Terdaftar (*Known*)** atau **Orang Asing (*Intruder*)**.
+   - Server menerima *stream* `JPEG` UDP dari ESP32-CAM dan menjalankan deteksi (**YuNet**, `face_score_threshold = 0.68`) + pengenalan wajah (**SFace** asinkron di *worker pool* dengan *track cache* `0,45 detik` / `65 px`) serta penulisan snapshot SQLite WAL asinkron guna mencegah *stutter* frame.
 
 ### 1.4 Toolchain & Manajemen Jaringan Firmware
 - **Toolchain Monorepo PlatformIO (`platformio.ini`):** Menggunakan `platform = espressif32@^6.9.0` (`6.13.0`), `framework = arduino`, dengan 2 environment (`[env:esp32d]` dan `[env:esp32cam]`), `upload_speed = 460800`, `monitor_speed = 115200`, serta `monitor_dtr = 0` dan `monitor_rts = 0`.
 - **Multi-WiFi Otomatis (`WiFiMulti`):** Menyimpan daftar SSID Wi-Fi Kos dan Hotspot HP/Kampus sekaligus di dalam `include/secrets.h` (di-`.gitignore`) sehingga board otomatis berpindah jaringan tanpa *flash* ulang.
-- **Auto-Discovery URL Quick Tunnel (`*.trycloudflare.com`):**
-  - Saat `cloudflared` di `fvault` menyala/restart, `fvault` mem-publish URL `*.trycloudflare.com` aktif sebagai **MQTT Retained Message**.
-  - **ESP32-D** membaca pesan MQTT tersebut lalu meneruskannya lewat kabel `UART2` (`GPIO 17` $\rightarrow$ `GPIO 15`) ke **ESP32-CAM**.
-  - **ESP32-CAM** membuka koneksi **Persistent WebSocket Binary Stream (`wss://`)** ke URL baru tersebut tanpa perlu *flash* ulang.
+- **Auto-Discovery Endpoint WireGuard (`wg://<wan_ip>:51820`):**
+  - Saat startup di `fvault`, server mendeteksi IP WAN aktif (STUN) lalu mem-publish `wg://<wan_ip>:51820` sebagai **MQTT Retained Message**.
+  - **ESP32-D** meneruskan update tersebut lewat `UART2` (`GPIO 17` $\rightarrow$ `GPIO 15`) ke **ESP32-CAM**, sehingga bila IP WAN ISP berubah, `ESP32-CAM` tetap bisa handshake tanpa *flash* ulang.
+  - Saat berada di subnet LAN rumah, `ESP32-CAM` mencoba endpoint LAN (`192.168.100.16`) lebih dulu dengan *auto-failover* 15 detik ke endpoint WAN (`IPv4 Port Mapping`).
 
 ---
 
@@ -68,9 +68,10 @@ Mengacu pada dokumen infrastruktur [HOME_SERVER.md](HOME_SERVER.md):
   - **Live Face Enrollment:** Pendaftaran wajah *Known* dilakukan dari Web Dashboard (ambil *snapshot* kamera / unggah foto + nama) ke `/home/farrel/iot-cctv/data/faces/`.
 
 ### 2.2 Topologi Komunikasi Jaringan & Service
-- **Telemetri & Kendali (`ESP32-D` $\leftrightarrow$ `fvault`):** **Private Cloud MQTT Gratis (EMQX Serverless / HiveMQ Cloud)** dengan Username & Password TLS.
-- **Relay Stream Video (`ESP32-CAM` $\rightarrow$ `fvault`):** **Persistent WebSocket Binary Stream (`wss://`)** via Cloudflare Quick Tunnel (`*.trycloudflare.com`).
-- **Lokasi & Service di `fvault`:** `/home/farrel/iot-cctv/`, bind eksklusif ke **`127.0.0.1:3300`**, database SQLite `/home/farrel/iot-cctv/data/cctv.db`, user service `iot-cctv.service` (`MemoryHigh=512M`, `MemoryMax=768M`).
+- **Telemetri & Kendali (`ESP32-D` $\leftrightarrow$ `fvault`):** **Private Cloud MQTT Gratis (EMQX Serverless / HiveMQ Cloud)** dengan Username & Password TLS (`8883`).
+- **Stream Video (`ESP32-CAM` $\rightarrow$ `fvault`):** **Chunked HMAC-UDP (`<=1280 B` per paket, port `3301/udp`) lewat WireGuard `wg0` (`51820/udp`, tunnel `10.8.0.2/32 -> 10.8.0.1/24`)** — menghilangkan hambatan `TCP_SND_BUF = 5744 B` pada WebSocket TCP. (`/ws/cam` tetap dipertahankan sebagai jalur kompatibilitas internal.)
+- **Web Dashboard (`acer` / HP $\rightarrow$ `fvault`):** Diakses privat lewat **Tailscale (`100.69.251.58:3300`)** tanpa Cloudflare Quick Tunnel (`enable_tunnel: false`), dibatasi di `ufw` hanya untuk IP Tailscale pribadi.
+- **Lokasi & Service di `fvault`:** `/home/farrel/iot-cctv/`, database SQLite `/home/farrel/iot-cctv/data/cctv.db`, user service `iot-cctv.service` (`MemoryHigh=512M`, `MemoryMax=768M`) & system service `wg-quick@wg0`.
 
 ---
 
@@ -97,15 +98,15 @@ Mengacu pada dokumen infrastruktur [HOME_SERVER.md](HOME_SERVER.md):
 
 > **Catatan:** Melewati tahap servo **tidak menghalangi** pengembangan Wi-Fi, *streaming* kamera ke `fvault`, maupun deteksi/pengenalan wajah. Pin `GPIO 18` dan `GPIO 19` pada ESP32-D aman dibiarkan terbuka (*unconnected*) sampai servo siap dipasang. *(Saat mengaktifkan Wi-Fi/streaming nanti, pindahkan suplai `5V` ESP32-CAM ke adaptor eksternal $5\text{V}$ ($2\text{A}\text{--}3\text{A}$) agar terhindar dari `brownout reset`)*
 
-#### Tahap B: Implementasi Software/CV, Web Dashboard, & Deploy `fvault` — **SELESAI (Tinggal Isi Kredensial & Nyalakan Service)**
+#### Tahap B: Implementasi Software/CV, Web Dashboard, Cara 2 (`WireGuard + UDP`), & Deploy `fvault` — **SELESAI & TERVERIFIKASI LIVE**
 1. **Firmware Stage 1 & Konektivitas (`esp32cam` & `esp32d`):**
-   - `include/secrets.example.h` (template Wi-Fi + MQTT TLS + token kamera) — salin ke `include/secrets.h` (di-`.gitignore`).
-   - `src/esp32cam/main.cpp`: *Stage 1 Motion Centroid* via `esp_jpg_decode` (`JPG_SCALE_8X`, grid $40\times30$), `WiFiMulti`, klien WebSocket `wss://` (`links2004/WebSockets`), kontrol Flash (`GPIO 4`), dan sinkronisasi `URL:` via `UART1`.
+   - `include/secrets.example.h` (template Wi-Fi + MQTT TLS + token kamera + WireGuard key/endpoint/port) — salin ke `include/secrets.h` (di-`.gitignore`).
+   - `src/esp32cam/main.cpp`: `VGA 640×480` (`CAMERA_FB_IN_DRAM`, `15 MHz XCLK`, fallback otomatis ke `HVGA`/`CIF`/`QVGA`), *Stage 1 Motion Centroid* via `esp_jpg_decode` (`JPG_SCALE_8X`, grid hingga $80\times60$), `WiFiMulti`, klien `WireGuard-ESP32` (`wg0`) + pengirim chunked `WiFiUDP` bertag `HMAC-SHA256`, kontrol Flash (`GPIO 4`), dan update endpoint `URL:` via `UART1`.
    - `src/esp32d/main.cpp`: `WiFiMulti`, MQTT TLS (`PubSubClient`), state machine `AUTO`/`MANUAL` (*deadzone* $\pm 15\%$, *settling cooldown* $200\text{ ms}$, *timeout* $30\text{ dtk}$), serta penerus `URL:` ke ESP32-CAM via `UART2`.
 2. **Backend & Deploy `fvault` (`/home/farrel/iot-cctv/` — Terverifikasi Langsung via SSH):**
-   - Seluruh file `server/`, build statis UI `public/`, dan `~/.config/systemd/user/iot-cctv.service` sudah terpasang di `fvault`.
-   - `.venv` Python 3.13.5 (`--without-pip` + `get-pip.py`), `cloudflared version 2026.11.1` (`/home/farrel/iot-cctv/bin/cloudflared`), dan model ONNX `YuNet` (`228K`) + `SFace` (`37M`) sudah terpasang.
-   - Uji langsung di `fvault`: `3/3` test (`unittest`) lolos dalam `0.083s`, `/api/health` + penyajian UI statis HTTP `200`, dan rata-rata inferensi CPU Intel i5-8250U (`YuNet` $320\times240$) hanya **`3.8 ms`/frame**.
+   - Seluruh file `server/`, build statis UI `public/`, `~/.config/systemd/user/iot-cctv.service`, dan `/etc/wireguard/wg0.conf` (`wg-quick@wg0`) sudah aktif di `fvault`.
+   - `.venv` Python 3.13.5 (`--without-pip` + `get-pip.py`) dan model ONNX `YuNet` (`228K`) + `SFace` (`37M`) sudah terpasang (`cloudflared` dinonaktifkan dengan `enable_tunnel: false`).
+   - Uji terukur di `fvault`: `6/6` unittest lolos (`0.292s`), stream `VGA` LAN via `wg0` stabil di **`9,4 FPS drop=0 infer_ms=~30 ms`**, serta uji WAN hotspot seluler lewat `IPv4 Port Mapping 51820/udp` tembus di **`5,2–7,8 FPS drop=0`**.
 3. **Frontend Web Dashboard (`web/` $\rightarrow$ static build di `server/public/` & `/home/farrel/iot-cctv/public/`):**
    - Dibangun dengan **React 19 + Vite + Tailwind CSS v4 + HeroUI v3 (`@heroui/react`, `@heroui/styles`) + font `Inter Variable`** serta token Light/Dark `oklch` custom pada `web/src/styles/globals.css`.
    - Fitur: PIN Lock 6-digit (`InputOTP`), Live MJPEG stream + alert status verifikasi (`Known`/`Intruder`), kendali `AUTO`/`MANUAL` + D-Pad Pan-Tilt + Flash LED, Log Deteksi (`Table` + modal preview snapshot), dan *Live Face Enrollment*.

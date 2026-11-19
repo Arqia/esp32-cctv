@@ -40,7 +40,7 @@ Mengacu pada [HANDOFF.md](HANDOFF.md), hal berikut **dikunci bersama** dan tidak
   - Servo Pan → `GPIO 18` (`20°–160°`), Servo Tilt → `GPIO 19` (`35°–135°`), Flash LED → `GPIO 4`
   - Pertahankan `monitor_dtr = 0` dan `monitor_rts = 0` di `platformio.ini`.
 - **Format video & AI:**
-  - Kamera terkunci di `QVGA 320×240 JPEG`.
+  - Kamera memakai `VGA 640×480 JPEG` dengan `CAMERA_FB_IN_DRAM` (tanpa `PSRAM`, `15 MHz XCLK`) serta fallback otomatis `HVGA`/`CIF`/`QVGA` via chunked HMAC-UDP di atas WireGuard (`wg0`). Jangan mengembalikan ke `CAMERA_FB_IN_PSRAM` (memicu interferensi Wi-Fi pada board target).
   - Backend `server/` memakai OpenCV CPU-only (`YuNet + SFace`); hindari menambah library berat (PyTorch/CUDA/TensorFlow) karena target server memakai CPU dengan RAM terbatas.
 - **Kompatibilitas build:** firmware di `src/` harus tetap bisa di-compile menggunakan `secrets.example.h` jika `secrets.h` belum ada.
 - **Frontend `web/`:** gunakan HeroUI v3 dan token warna di `web/src/styles/globals.css`. Jangan mengedit isi folder `server/public/` secara manual karena folder tersebut di-generate oleh `npm run build`.

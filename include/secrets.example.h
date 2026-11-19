@@ -23,3 +23,14 @@ static constexpr size_t WIFI_COUNT = sizeof(WIFI_LIST) / sizeof(WIFI_LIST[0]);
 
 // Harus sama persis dengan "cam_token" di /home/farrel/iot-cctv/secrets/config.json
 #define SECRET_CAM_TOKEN   "ganti-dengan-token-acak-panjang"
+
+// Konfigurasi WireGuard + UDP video streaming (Cara 2)
+#define SECRET_WG_ENABLE            1
+#define SECRET_WG_PRIVATE_KEY       "ganti-dengan-private-key-wireguard-esp32"
+#define SECRET_WG_SERVER_PUBLIC_KEY "ganti-dengan-public-key-wireguard-fvault"
+#define SECRET_WG_LOCAL_IP          10, 8, 0, 2
+#define SECRET_WG_SERVER_IP         10, 8, 0, 1
+#define SECRET_WG_LAN_ENDPOINT      "192.168.100.16"
+#define SECRET_WG_WAN_ENDPOINT      "125.160.155.195"
+#define SECRET_WG_PORT              51820
+#define SECRET_UDP_VIDEO_PORT       3301

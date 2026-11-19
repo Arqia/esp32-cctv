@@ -65,23 +65,28 @@ def main() -> int:
         os.getenv("CLOUDFLARED_BIN", "cloudflared"),
         "tunnel",
         "--no-autoupdate",
+        "--protocol",
+        "http2",
         "--url",
         f"http://{cfg.host}:{cfg.port}",
     ]
 
     api_proc = subprocess.Popen(uvicorn_cmd, cwd=str(Path(__file__).resolve().parent))
     cf_proc: subprocess.Popen[str] | None = None
-    try:
-        cf_proc = subprocess.Popen(
-            cf_cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            bufsize=1,
-        )
-        threading.Thread(target=_pump_cloudflared, args=(cf_proc, cfg.port), daemon=True).start()
-    except FileNotFoundError:
-        print("[WARN] cloudflared tidak ditemukan; menjalankan server lokal tanpa tunnel.", flush=True)
+    if cfg.enable_tunnel or "--with-tunnel" in sys.argv[1:]:
+        try:
+            cf_proc = subprocess.Popen(
+                cf_cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+            )
+            threading.Thread(target=_pump_cloudflared, args=(cf_proc, cfg.port), daemon=True).start()
+        except FileNotFoundError:
+            print("[WARN] cloudflared tidak ditemukan; menjalankan server lokal tanpa tunnel.", flush=True)
+    else:
+        print(f"[INFO] Server berjalan tanpa Cloudflare tunnel ({cfg.host}:{cfg.port}, UDP {cfg.udp_host}:{cfg.udp_port}).", flush=True)
 
     def _stop(*_args) -> None:
         if cf_proc and cf_proc.poll() is None:

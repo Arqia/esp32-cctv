@@ -43,6 +43,11 @@ class Settings:
     db_path: Path
     host: str
     port: int
+    udp_host: str
+    udp_port: int
+    wg_port: int
+    wg_endpoint: str
+    enable_tunnel: bool
     dashboard_pin: str
     cam_token: str
     session_secret: str
@@ -92,6 +97,11 @@ def load_settings(base_dir: Path | None = None) -> Settings:
         db_path=data_dir / "cctv.db",
         host=get("host", "127.0.0.1"),
         port=int(get("port", "3300")),
+        udp_host=get("udp_host", "127.0.0.1"),
+        udp_port=int(get("udp_port", "3301")),
+        wg_port=int(get("wg_port", "51820")),
+        wg_endpoint=get("wg_endpoint", ""),
+        enable_tunnel=get("enable_tunnel", "false").lower() in ("1", "true", "yes"),
         dashboard_pin=get("dashboard_pin", "123456"),
         cam_token=get("cam_token", "dev-cam-token"),
         session_secret=session_secret,
@@ -103,6 +113,6 @@ def load_settings(base_dir: Path | None = None) -> Settings:
         mqtt_prefix=get("mqtt_prefix", "cctv"),
         cooldown_sec=float(get("cooldown_sec", "10.0")),
         max_snapshots=int(get("max_snapshots", "500")),
-        face_score_threshold=float(get("face_score_threshold", "0.85")),
+        face_score_threshold=float(get("face_score_threshold", "0.68")),
         face_match_threshold=float(get("face_match_threshold", "0.363")),
     )

@@ -1,10 +1,15 @@
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import Future, ThreadPoolExecutor
 import hashlib
 import hmac
+import os
+import socket
+import struct
+import threading
 import time
-from collections import defaultdict
+from collections import defaultdict, deque
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -33,6 +38,81 @@ from vision import DetectionResult, FaceEngine
 
 SESSION_COOKIE = "iot_cctv_session"
 SESSION_TTL_SEC = 86400
+UDP_HDR_STRUCT = struct.Struct("<2sBBIHH8s")
+UDP_MAGIC = b"EV"
+UDP_VERSION = 1
+UDP_MAX_CHUNKS = 128
+UDP_MAX_IN_FLIGHT = 4
+UDP_FRAME_TIMEOUT_SEC = 0.4
+
+
+class UdpFrameAssembler:
+    """Reassemble HMAC-authenticated chunked JPEG frames received over UDP."""
+
+    def __init__(self, cam_token: str) -> None:
+        self._key = cam_token.encode("utf-8")
+        self._frames: dict[int, dict[str, Any]] = {}
+        self._completed: deque[int] = deque(maxlen=16)
+
+    def feed(self, datagram: bytes, now: float | None = None) -> bytes | None:
+        if len(datagram) <= UDP_HDR_STRUCT.size:
+            return None
+        magic, ver, _flags, fid, idx, total, tag = UDP_HDR_STRUCT.unpack_from(datagram, 0)
+        if magic != UDP_MAGIC or ver != UDP_VERSION or total == 0 or total > UDP_MAX_CHUNKS or idx >= total:
+            return None
+
+        payload = datagram[UDP_HDR_STRUCT.size :]
+        expected = hmac.new(self._key, datagram[:12] + payload, hashlib.sha256).digest()[:8]
+        if not hmac.compare_digest(tag, expected):
+            return None
+        if fid in self._completed:
+            return None
+
+        t = time.monotonic() if now is None else now
+        stale = [k for k, v in self._frames.items() if t - v["ts"] > UDP_FRAME_TIMEOUT_SEC]
+        for k in stale:
+            del self._frames[k]
+
+        entry = self._frames.get(fid)
+        if entry is None:
+            while len(self._frames) >= UDP_MAX_IN_FLIGHT:
+                oldest = min(self._frames.items(), key=lambda item: item[1]["ts"])[0]
+                del self._frames[oldest]
+            entry = {"total": total, "ts": t, "chunks": {}}
+            self._frames[fid] = entry
+        elif entry["total"] != total:
+            return None
+
+        entry["chunks"][idx] = payload
+        if len(entry["chunks"]) < total:
+            return None
+
+        del self._frames[fid]
+        self._completed.append(fid)
+        jpeg = b"".join(entry["chunks"][i] for i in range(total))
+        if not jpeg.startswith(b"\xff\xd8"):
+            return None
+        return jpeg
+
+
+def _discover_stun_ip(timeout: float = 2.5) -> str:
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.settimeout(timeout)
+            tid = os.urandom(12)
+            s.sendto(struct.pack("!HHI12s", 1, 0, 0x2112A442, tid), ("stun.l.google.com", 19302))
+            data, _ = s.recvfrom(1024)
+        i = 20
+        while i + 4 <= len(data):
+            t, l = struct.unpack("!HH", data[i : i + 4])
+            val = data[i + 4 : i + 4 + l]
+            if t == 0x20 and len(val) >= 8:
+                ip_bytes = bytes(b ^ ((0x2112A442 >> ((3 - k) * 8)) & 0xFF) for k, b in enumerate(val[4:8]))
+                return socket.inet_ntoa(ip_bytes)
+            i += 4 + ((l + 3) & ~3)
+    except Exception:
+        return ""
+    return ""
 
 
 class LoginBody(BaseModel):
@@ -99,11 +179,24 @@ def create_app(settings: Settings | None = None, engine: FaceEngine | None = Non
         "login_failures": defaultdict(list),
         "enrolled": db.load_embeddings(),
         "last_ui_push_ts": 0.0,
+        "last_db_future": None,
     }
 
-    frame_cond = asyncio.Condition()
+    stream_queues: set[asyncio.Queue[bytes]] = set()
     ui_clients: set[WebSocket] = set()
+    db_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="db")
+    active_cam_ws: WebSocket | None = None
     main_loop: asyncio.AbstractEventLoop | None = None
+    assembler = UdpFrameAssembler(cfg.cam_token)
+    udp_queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=1)
+    ingest_stats: dict[str, Any] = {
+        "proc_count": 0,
+        "dropped": 0,
+        "last_rx_mono": 0.0,
+        "rx_gap_max": 0.0,
+        "last_perf_mono": time.monotonic(),
+        "prev_det_sig": (),
+    }
 
     async def broadcast_status() -> None:
         if not ui_clients:
@@ -112,7 +205,7 @@ def create_app(settings: Settings | None = None, engine: FaceEngine | None = Non
         dead: list[WebSocket] = []
         for ws in list(ui_clients):
             try:
-                await ws.send_json(payload)
+                await asyncio.wait_for(ws.send_json(payload), timeout=0.5)
             except Exception:
                 dead.append(ws)
         for ws in dead:
@@ -166,17 +259,141 @@ def create_app(settings: Settings | None = None, engine: FaceEngine | None = Non
         if not _verify_session(cfg.session_secret, request.cookies.get(SESSION_COOKIE)):
             raise HTTPException(status_code=401, detail="PIN diperlukan")
 
+    async def ingest_frame(raw_jpeg: bytes) -> bool:
+        if not raw_jpeg:
+            return False
+        now_rx = time.monotonic()
+        last_rx = float(ingest_stats["last_rx_mono"])
+        if last_rx > 0:
+            ingest_stats["rx_gap_max"] = max(float(ingest_stats["rx_gap_max"]), (now_rx - last_rx) * 1000.0)
+        ingest_stats["last_rx_mono"] = now_rx
+
+        try:
+            annotated, detections, infer_ms = await asyncio.to_thread(
+                face_engine.process_frame, raw_jpeg, state["enrolled"]
+            )
+        except ValueError:
+            return False
+
+        ingest_stats["proc_count"] += 1
+        now = time.time()
+        prev_ts = float(state["last_frame_ts"])
+        if prev_ts > 0:
+            dt = max(0.001, now - prev_ts)
+            inst_fps = 1.0 / dt
+            state["fps"] = inst_fps if state["fps"] == 0 else (state["fps"] * 0.8 + inst_fps * 0.2)
+        state["last_frame_ts"] = now
+        state["infer_ms"] = infer_ms
+        state["latest_raw_jpeg"] = raw_jpeg
+        state["latest_annotated_jpeg"] = annotated
+        state["frame_seq"] += 1
+        state["latest_detections"] = [
+            {"label": d.label, "status": d.status, "score": round(d.score, 3), "box": list(d.box)}
+            for d in detections
+        ]
+
+        _maybe_log_detections(detections, annotated, now, cfg, db, state, db_pool)
+
+        for q in list(stream_queues):
+            if q.full():
+                try:
+                    q.get_nowait()
+                    ingest_stats["dropped"] += 1
+                except asyncio.QueueEmpty:
+                    pass
+            try:
+                q.put_nowait(annotated)
+            except asyncio.QueueFull:
+                pass
+
+        det_sig = tuple((d.status, d.label) for d in detections)
+        if (
+            (now - float(state["last_ui_push_ts"])) >= 0.25
+            or det_sig != ingest_stats["prev_det_sig"]
+            or state["frame_seq"] == 1
+        ):
+            ingest_stats["prev_det_sig"] = det_sig
+            state["last_ui_push_ts"] = now
+            await broadcast_status()
+
+        mono_now = time.monotonic()
+        dt_perf = mono_now - float(ingest_stats["last_perf_mono"])
+        if dt_perf >= 10.0:
+            print(
+                f"[PERF] fps={ingest_stats['proc_count'] / dt_perf:.1f} drop={ingest_stats['dropped']} "
+                f"infer_ms={infer_ms:.1f} rx_gap_max_ms={ingest_stats['rx_gap_max']:.0f}",
+                flush=True,
+            )
+            ingest_stats["proc_count"] = 0
+            ingest_stats["dropped"] = 0
+            ingest_stats["rx_gap_max"] = 0.0
+            ingest_stats["last_perf_mono"] = mono_now
+        return True
+
+    class _UdpVideoProtocol(asyncio.DatagramProtocol):
+        def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:
+            jpeg = assembler.feed(data)
+            if jpeg is None:
+                return
+            if udp_queue.full():
+                try:
+                    udp_queue.get_nowait()
+                    ingest_stats["dropped"] += 1
+                except asyncio.QueueEmpty:
+                    pass
+            try:
+                udp_queue.put_nowait(jpeg)
+            except asyncio.QueueFull:
+                pass
+
+    async def _udp_worker() -> None:
+        while True:
+            jpeg = await udp_queue.get()
+            await ingest_frame(jpeg)
+
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         nonlocal main_loop
         main_loop = asyncio.get_running_loop()
         mqtt_bridge.start()
+        udp_transport = None
+        udp_worker_task = None
+        if cfg.udp_port >= 0:
+            udp_transport, _ = await main_loop.create_datagram_endpoint(
+                _UdpVideoProtocol,
+                local_addr=(cfg.udp_host, cfg.udp_port),
+            )
+            sock = udp_transport.get_extra_info("socket")
+            app.state.udp_port = sock.getsockname()[1] if sock else cfg.udp_port
+            udp_worker_task = asyncio.create_task(_udp_worker())
+
+        if cfg.mqtt_host and not cfg.enable_tunnel:
+            def _publish_wg() -> None:
+                ep = cfg.wg_endpoint or _discover_stun_ip()
+                if ep:
+                    url = f"wg://{ep}:{cfg.wg_port}"
+                    state["tunnel_url"] = url
+                    mqtt_bridge.publish_tunnel_url(url)
+                    if main_loop is not None and main_loop.is_running():
+                        asyncio.run_coroutine_threadsafe(broadcast_status(), main_loop)
+
+            threading.Thread(target=_publish_wg, daemon=True).start()
+
         try:
             await asyncio.to_thread(face_engine.load)
         except Exception as exc:
             print(f"[WARN] Gagal memuat model ONNX saat startup: {exc}")
         yield
+        if udp_transport is not None:
+            udp_transport.close()
+        if udp_worker_task is not None:
+            udp_worker_task.cancel()
+            try:
+                await udp_worker_task
+            except asyncio.CancelledError:
+                pass
         mqtt_bridge.stop()
+        db_pool.shutdown(wait=True)
 
     app = FastAPI(title="IoT Smart CCTV", lifespan=lifespan)
     app.state.settings = cfg
@@ -184,6 +401,7 @@ def create_app(settings: Settings | None = None, engine: FaceEngine | None = Non
     app.state.engine = face_engine
     app.state.state = state
     app.state.mqtt = mqtt_bridge
+    app.state.udp_port = cfg.udp_port
 
     @app.get("/api/health")
     def health() -> dict:
@@ -317,7 +535,10 @@ def create_app(settings: Settings | None = None, engine: FaceEngine | None = Non
         return FileResponse(safe_path, media_type="image/jpeg")
 
     @app.get("/api/events", dependencies=[Depends(require_auth)])
-    def list_events(limit: int = Query(50, ge=1, le=200), status: str | None = None) -> dict:
+    async def list_events(limit: int = Query(50, ge=1, le=200), status: str | None = None) -> dict:
+        fut = state["last_db_future"]
+        if isinstance(fut, Future) and not fut.done():
+            await asyncio.to_thread(fut.result)
         return {"events": db.list_events(limit=limit, status=status)}
 
     @app.get("/api/snapshots/{filename}", dependencies=[Depends(require_auth)])
@@ -330,19 +551,18 @@ def create_app(settings: Settings | None = None, engine: FaceEngine | None = Non
     @app.get("/api/stream", dependencies=[Depends(require_auth)])
     async def mjpeg_stream(request: Request):
         async def frame_generator():
-            last_seq = -1
-            while True:
-                if await request.is_disconnected():
-                    break
-                async with frame_cond:
-                    if state["frame_seq"] == last_seq:
-                        try:
-                            await asyncio.wait_for(frame_cond.wait(), timeout=2.5)
-                        except asyncio.TimeoutError:
-                            continue
-                    last_seq = state["frame_seq"]
-                    frame = state["latest_annotated_jpeg"]
-                if frame:
+            q: asyncio.Queue[bytes] = asyncio.Queue(maxsize=2)
+            if state["latest_annotated_jpeg"]:
+                q.put_nowait(state["latest_annotated_jpeg"])
+            stream_queues.add(q)
+            try:
+                while True:
+                    if await request.is_disconnected():
+                        break
+                    try:
+                        frame = await asyncio.wait_for(q.get(), timeout=2.5)
+                    except asyncio.TimeoutError:
+                        continue
                     yield (
                         b"--frame\r\n"
                         b"Content-Type: image/jpeg\r\n"
@@ -350,11 +570,13 @@ def create_app(settings: Settings | None = None, engine: FaceEngine | None = Non
                         + frame
                         + b"\r\n"
                     )
+            finally:
+                stream_queues.discard(q)
 
         return StreamingResponse(
             frame_generator(),
             media_type="multipart/x-mixed-replace; boundary=frame",
-            headers={"Cache-Control": "no-store"},
+            headers={"Cache-Control": "no-store, no-cache, no-transform", "X-Accel-Buffering": "no"},
         )
 
     @app.websocket("/ws/ui")
@@ -375,112 +597,32 @@ def create_app(settings: Settings | None = None, engine: FaceEngine | None = Non
 
     @app.websocket("/ws/cam")
     async def ws_cam(websocket: WebSocket, token: str = Query("")):
+        nonlocal active_cam_ws
         if not hmac.compare_digest(token, cfg.cam_token):
             await websocket.close(code=4403)
             return
         await websocket.accept()
 
-        pending_frame: bytes | None = None
-        rx_done = False
-        wake = asyncio.Event()
-        rx_count = 0
-        proc_count = 0
-        dropped = 0
-        last_rx_mono = 0.0
-        rx_gap_max = 0.0
-        last_perf_mono = time.monotonic()
-
-        async def _rx_loop() -> None:
-            nonlocal pending_frame, rx_done, rx_count, dropped, last_rx_mono, rx_gap_max
+        prev_ws = active_cam_ws
+        active_cam_ws = websocket
+        if prev_ws is not None and prev_ws is not websocket:
             try:
-                while True:
-                    raw_jpeg = await websocket.receive_bytes()
-                    if not raw_jpeg:
-                        continue
-                    now_rx = time.monotonic()
-                    if last_rx_mono > 0:
-                        rx_gap_max = max(rx_gap_max, (now_rx - last_rx_mono) * 1000.0)
-                    last_rx_mono = now_rx
-                    rx_count += 1
-                    if pending_frame is not None:
-                        dropped += 1
-                    pending_frame = raw_jpeg
-                    wake.set()
-            except WebSocketDisconnect:
+                await prev_ws.close()
+            except Exception:
                 pass
-            finally:
-                rx_done = True
-                wake.set()
 
-        rx_task = asyncio.create_task(_rx_loop())
-        prev_det_sig: tuple[tuple[str, str], ...] = ()
         try:
             while True:
-                if pending_frame is None:
-                    if rx_done:
-                        break
-                    await wake.wait()
-                    wake.clear()
-
-                raw_jpeg = pending_frame
-                pending_frame = None
-                if raw_jpeg is None:
-                    if rx_done:
-                        break
-                    continue
-
                 try:
-                    annotated, detections, infer_ms = await asyncio.to_thread(
-                        face_engine.process_frame, raw_jpeg, state["enrolled"]
-                    )
-                except ValueError:
-                    continue
-
-                proc_count += 1
-                now = time.time()
-                prev_ts = float(state["last_frame_ts"])
-                if prev_ts > 0:
-                    dt = max(0.001, now - prev_ts)
-                    inst_fps = 1.0 / dt
-                    state["fps"] = inst_fps if state["fps"] == 0 else (state["fps"] * 0.8 + inst_fps * 0.2)
-                state["last_frame_ts"] = now
-                state["infer_ms"] = infer_ms
-                state["latest_raw_jpeg"] = raw_jpeg
-                state["latest_annotated_jpeg"] = annotated
-                state["frame_seq"] += 1
-                state["latest_detections"] = [
-                    {"label": d.label, "status": d.status, "score": round(d.score, 3), "box": list(d.box)}
-                    for d in detections
-                ]
-
-                _maybe_log_detections(detections, annotated, now, cfg, db, state["cooldowns"])
-
-                async with frame_cond:
-                    frame_cond.notify_all()
-
-                det_sig = tuple((d.status, d.label) for d in detections)
-                if (now - float(state["last_ui_push_ts"])) >= 0.25 or det_sig != prev_det_sig or state["frame_seq"] == 1:
-                    prev_det_sig = det_sig
-                    state["last_ui_push_ts"] = now
-                    await broadcast_status()
-
-                mono_now = time.monotonic()
-                dt_perf = mono_now - last_perf_mono
-                if dt_perf >= 10.0:
-                    print(
-                        f"[PERF] rx_fps={rx_count / dt_perf:.1f} proc_fps={proc_count / dt_perf:.1f} "
-                        f"drop={dropped} infer_ms={infer_ms:.1f} rx_gap_max_ms={rx_gap_max:.0f}",
-                        flush=True,
-                    )
-                    rx_count = 0
-                    proc_count = 0
-                    dropped = 0
-                    rx_gap_max = 0.0
-                    last_perf_mono = mono_now
+                    raw_jpeg = await asyncio.wait_for(websocket.receive_bytes(), timeout=15.0)
+                except asyncio.TimeoutError:
+                    break
+                await ingest_frame(raw_jpeg)
+        except WebSocketDisconnect:
+            pass
         finally:
-            if not rx_task.done():
-                rx_task.cancel()
-            await asyncio.gather(rx_task, return_exceptions=True)
+            if active_cam_ws is websocket:
+                active_cam_ws = None
 
     if (cfg.public_dir / "index.html").is_file():
         assets_dir = cfg.public_dir / "assets"
@@ -505,14 +647,19 @@ def _maybe_log_detections(
     now: float,
     cfg: Settings,
     db: Database,
-    cooldowns: dict[str, float],
+    state: dict[str, Any],
+    db_pool: ThreadPoolExecutor,
 ) -> None:
+    cooldowns: dict[str, float] = state["cooldowns"]
     for det in detections:
         key = f"{det.status}:{det.label}"
         last_ts = cooldowns.get(key, 0.0)
         if now - last_ts >= cfg.cooldown_sec:
             cooldowns[key] = now
-            db.record_event(det.label, det.status, det.score, annotated_jpeg, cfg.max_snapshots)
+            # Tulis snapshot/SQLite di thread terpisah agar I/O disk tidak menahan stream video.
+            state["last_db_future"] = db_pool.submit(
+                db.record_event, det.label, det.status, det.score, annotated_jpeg, cfg.max_snapshots
+            )
 
 
 app = create_app()

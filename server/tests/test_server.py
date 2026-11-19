@@ -1,7 +1,13 @@
 from __future__ import annotations
 
+from dataclasses import replace
+import hashlib
+import hmac
 import os
+import socket
+import struct
 import sys
+import time
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -14,10 +20,22 @@ SERVER_DIR = Path(__file__).resolve().parents[1]
 if str(SERVER_DIR) not in sys.path:
     sys.path.insert(0, str(SERVER_DIR))
 
-from app import create_app
+from app import UDP_HDR_STRUCT, UdpFrameAssembler, create_app
 from config import load_settings
 from db import Database
 from vision import DetectionResult
+
+
+def _build_udp_chunks(frame_id: int, jpeg_bytes: bytes, token: str, chunk_size: int = 1280) -> list[bytes]:
+    key = token.encode("utf-8")
+    parts = [jpeg_bytes[i : i + chunk_size] for i in range(0, len(jpeg_bytes), chunk_size)]
+    total = len(parts)
+    pkts: list[bytes] = []
+    for idx, chunk in enumerate(parts):
+        prefix = struct.pack("<2sBBIHH", b"EV", 1, 0, frame_id, idx, total)
+        tag = hmac.new(key, prefix + chunk, hashlib.sha256).digest()[:8]
+        pkts.append(prefix + tag + chunk)
+    return pkts
 
 
 def _make_jpeg_bytes(width: int = 320, height: int = 240) -> bytes:
@@ -67,7 +85,7 @@ class ServerTests(unittest.TestCase):
 
     def test_auth_ws_cam_and_enrollment(self) -> None:
         with TemporaryDirectory() as tmp:
-            cfg = load_settings(Path(tmp))
+            cfg = replace(load_settings(Path(tmp)), udp_port=0)
             app = create_app(settings=cfg, engine=StubFaceEngine(status="Known", label="Farrel", score=0.72))
 
             with TestClient(app) as client:
@@ -97,7 +115,7 @@ class ServerTests(unittest.TestCase):
                 self.assertEqual(len(client.get("/api/faces").json()["faces"]), 1)
 
     def test_static_frontend_served_from_server_public(self) -> None:
-        real_cfg = load_settings(Path(os.getenv("IOT_CCTV_DIR") or SERVER_DIR))
+        real_cfg = replace(load_settings(Path(os.getenv("IOT_CCTV_DIR") or SERVER_DIR)), udp_port=0)
         app = create_app(settings=real_cfg, engine=StubFaceEngine())
         with TestClient(app) as client:
             res = client.get("/")
@@ -112,6 +130,59 @@ class ServerTests(unittest.TestCase):
         eng._cached_tracks = [(120.0, 90.0, "Farrel", "Known", 0.71)]
         self.assertEqual(eng._pick_cached_track(135.0, 95.0), ("Farrel", "Known", 0.71))
         self.assertIsNone(eng._pick_cached_track(220.0, 95.0))
+
+    def test_udp_assembler_out_of_order_auth_and_expiry(self) -> None:
+        token = "secret-udp-token"
+        asm = UdpFrameAssembler(token)
+        jpg = _make_jpeg_bytes(640, 480)
+        chunks = _build_udp_chunks(42, jpg, token, chunk_size=500)
+        self.assertGreater(len(chunks), 2)
+
+        # Paket HMAC salah / korup harus ditolak
+        bad = bytearray(chunks[0])
+        bad[-1] ^= 0xFF
+        self.assertIsNone(asm.feed(bytes(bad), now=1.0))
+
+        # Reassembly out-of-order tetap menghasilkan JPEG utuh
+        for pkt in reversed(chunks[1:]):
+            self.assertIsNone(asm.feed(pkt, now=1.0))
+        out = asm.feed(chunks[0], now=1.05)
+        self.assertEqual(out, jpg)
+        # Duplikat frame_id diabaikan
+        self.assertIsNone(asm.feed(chunks[0], now=1.06))
+
+        # Frame tidak lengkap harus kadaluarsa dan tidak menghalangi frame baru
+        stale = _build_udp_chunks(43, jpg, token, chunk_size=500)
+        self.assertIsNone(asm.feed(stale[0], now=2.0))
+        fresh = _build_udp_chunks(44, jpg, token, chunk_size=len(jpg))
+        self.assertEqual(asm.feed(fresh[0], now=2.6), jpg)
+        self.assertNotIn(43, asm._frames)
+
+    def test_udp_video_ingest_endpoint(self) -> None:
+        with TemporaryDirectory() as tmp:
+            cfg = replace(load_settings(Path(tmp)), udp_host="127.0.0.1", udp_port=0)
+            app = create_app(settings=cfg, engine=StubFaceEngine(status="Known", label="Farrel", score=0.77))
+            with TestClient(app) as client:
+                self.assertGreater(app.state.udp_port, 0)
+                login = client.post("/api/auth/login", json={"pin": cfg.dashboard_pin})
+                self.assertEqual(login.status_code, 200)
+
+                jpg = _make_jpeg_bytes(640, 480)
+                pkts = _build_udp_chunks(99, jpg, cfg.cam_token, chunk_size=800)
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                    for pkt in pkts:
+                        s.sendto(pkt, ("127.0.0.1", app.state.udp_port))
+
+                deadline = time.monotonic() + 2.0
+                status = {}
+                while time.monotonic() < deadline:
+                    status = client.get("/api/status").json()
+                    if status.get("camOnline"):
+                        break
+                    time.sleep(0.05)
+                self.assertTrue(status.get("camOnline"))
+                self.assertEqual(status["detections"][0]["label"], "Farrel")
+
 
 
 if __name__ == "__main__":

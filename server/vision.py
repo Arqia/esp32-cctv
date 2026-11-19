@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import threading
 import time
 import urllib.request
@@ -57,7 +58,11 @@ class FaceEngine:
         self.models_dir = models_dir
         self.score_threshold = score_threshold
         self.match_threshold = match_threshold
-        self._lock = threading.Lock()
+        self._det_lock = threading.Lock()
+        self._rec_lock = threading.Lock()
+        self._state_lock = threading.Lock()
+        self._sface_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="sface")
+        self._sface_busy = False
         self._detector: cv2.FaceDetectorYN | None = None
         self._recognizer: cv2.FaceRecognizerSF | None = None
         self._last_sface_ts = 0.0
@@ -65,7 +70,7 @@ class FaceEngine:
         self._cached_tracks: list[tuple[float, float, str, str, float]] = []
 
     def load(self) -> None:
-        with self._lock:
+        with self._det_lock, self._rec_lock:
             if self._detector is not None and self._recognizer is not None:
                 return
             # Batasi thread OpenCV ke core fisik agar tidak rebutan barrier & menghemat CPU host.
@@ -111,15 +116,46 @@ class FaceEngine:
             return best_name, "Known", best_score
         return "Orang Asing", "Intruder", best_score
 
-    def _pick_cached_track(self, cx: float, cy: float) -> tuple[str, str, float] | None:
+    def _pick_cached_track(
+        self,
+        cx: float,
+        cy: float,
+        tracks: list[tuple[float, float, str, str, float]] | None = None,
+    ) -> tuple[str, str, float] | None:
+        src = self._cached_tracks if tracks is None else tracks
         best: tuple[str, str, float] | None = None
-        best_dist2 = 45.0 * 45.0
-        for tx, ty, label, status, score in self._cached_tracks:
+        best_dist2 = 65.0 * 65.0
+        for tx, ty, label, status, score in src:
             dist2 = (cx - tx) ** 2 + (cy - ty) ** 2
             if dist2 <= best_dist2:
                 best_dist2 = dist2
                 best = (label, status, score)
         return best
+
+    def _run_sface_bg(
+        self,
+        frame: np.ndarray,
+        faces: np.ndarray,
+        enrolled: list[tuple[int, str, np.ndarray]],
+        enrolled_sig: tuple[tuple[int, str], ...],
+    ) -> None:
+        try:
+            new_tracks: list[tuple[float, float, str, str, float]] = []
+            with self._rec_lock:
+                assert self._recognizer is not None
+                for face in faces:
+                    aligned = self._recognizer.alignCrop(frame, face)
+                    feat = self._recognizer.feature(aligned).copy()
+                    label, status, score = self._match_face(feat, enrolled)
+                    x, y, bw, bh = [float(v) for v in face[:4]]
+                    new_tracks.append((x + bw * 0.5, y + bh * 0.5, label, status, score))
+            with self._state_lock:
+                self._cached_tracks = new_tracks
+                self._last_sface_ts = time.perf_counter()
+                self._last_enrolled_sig = enrolled_sig
+        finally:
+            with self._state_lock:
+                self._sface_busy = False
 
     def process_frame(
         self,
@@ -138,41 +174,55 @@ class FaceEngine:
         detections: list[DetectionResult] = []
         enrolled_sig = tuple((fid, name) for fid, name, _ in enrolled)
 
-        with self._lock:
-            assert self._detector is not None and self._recognizer is not None
+        with self._det_lock:
+            assert self._detector is not None
             self._detector.setInputSize((w, h))
             _, faces = self._detector.detect(frame)
 
-            if faces is None or len(faces) == 0:
+        if faces is None or len(faces) == 0:
+            with self._state_lock:
                 self._cached_tracks = []
-                return jpeg_bytes, detections, (time.perf_counter() - t0) * 1000.0
+            return jpeg_bytes, detections, (time.perf_counter() - t0) * 1000.0
 
+        with self._state_lock:
+            tracks_snap = list(self._cached_tracks)
             need_sface = (
                 enrolled_sig != self._last_enrolled_sig
-                or (t0 - self._last_sface_ts) >= 0.30
-                or len(faces) != len(self._cached_tracks)
+                or (t0 - self._last_sface_ts) >= 0.45
+                or len(faces) != len(tracks_snap)
             )
-            new_tracks: list[tuple[float, float, str, str, float]] = []
-            ran_sface = False
-
+            should_launch = False
+            unmatched = False
+            resolved: list[tuple[int, int, int, int, tuple[str, str, float] | None]] = []
             for face in faces:
                 x, y, bw, bh = [int(v) for v in face[:4]]
-                cx = x + bw * 0.5
-                cy = y + bh * 0.5
-                cached = None if need_sface else self._pick_cached_track(cx, cy)
+                cached = self._pick_cached_track(x + bw * 0.5, y + bh * 0.5, tracks_snap)
                 if cached is None:
-                    aligned = self._recognizer.alignCrop(frame, face)
-                    feat = self._recognizer.feature(aligned).copy()
-                    label, status, score = self._match_face(feat, enrolled)
-                    ran_sface = True
-                else:
-                    label, status, score = cached
-                new_tracks.append((cx, cy, label, status, score))
+                    unmatched = True
+                resolved.append((x, y, bw, bh, cached))
+            if (need_sface or unmatched) and not self._sface_busy:
+                self._sface_busy = True
+                should_launch = True
 
-                x1 = max(0, x)
-                y1 = max(0, y)
-                x2 = min(w - 1, x + bw)
-                y2 = min(h - 1, y + bh)
+        if should_launch:
+            self._sface_pool.submit(
+                self._run_sface_bg,
+                frame.copy(),
+                faces.copy(),
+                list(enrolled),
+                enrolled_sig,
+            )
+
+        for x, y, bw, bh, cached in resolved:
+            x1 = max(0, x)
+            y1 = max(0, y)
+            x2 = min(w - 1, x + bw)
+            y2 = min(h - 1, y + bh)
+            if cached is None:
+                color = (60, 179, 245)
+                tag = "Scan..."
+            else:
+                label, status, score = cached
                 detections.append(
                     DetectionResult(
                         label=label,
@@ -181,30 +231,25 @@ class FaceEngine:
                         box=(x1, y1, x2 - x1, y2 - y1),
                     )
                 )
-
                 color = (94, 197, 34) if status == "Known" else (68, 68, 239)
-                cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
                 tag = f"{label} ({score:.2f})" if status == "Known" else f"Intruder ({score:.2f})"
-                (tw, th), _ = cv2.getTextSize(tag, cv2.FONT_HERSHEY_SIMPLEX, 0.45, 1)
-                label_y = max(th + 6, y1)
-                cv2.rectangle(frame, (x1, label_y - th - 6), (x1 + tw + 8, label_y), color, -1)
-                cv2.putText(
-                    frame,
-                    tag,
-                    (x1 + 4, label_y - 4),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.45,
-                    (255, 255, 255),
-                    1,
-                    cv2.LINE_AA,
-                )
 
-            self._cached_tracks = new_tracks
-            if ran_sface:
-                self._last_sface_ts = t0
-                self._last_enrolled_sig = enrolled_sig
+            cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
+            (tw, th), _ = cv2.getTextSize(tag, cv2.FONT_HERSHEY_SIMPLEX, 0.45, 1)
+            label_y = max(th + 6, y1)
+            cv2.rectangle(frame, (x1, label_y - th - 6), (x1 + tw + 8, label_y), color, -1)
+            cv2.putText(
+                frame,
+                tag,
+                (x1 + 4, label_y - 4),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.45,
+                (255, 255, 255),
+                1,
+                cv2.LINE_AA,
+            )
 
-        ok, out = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 72])
+        ok, out = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 65])
         if not ok:
             raise RuntimeError("Gagal encode frame hasil anotasi")
         infer_ms = (time.perf_counter() - t0) * 1000.0
@@ -225,8 +270,8 @@ class FaceEngine:
             img = cv2.resize(img, (int(w * scale), int(h * scale)))
             h, w = img.shape[:2]
 
-        with self._lock:
-            assert self._detector is not None and self._recognizer is not None
+        with self._det_lock:
+            assert self._detector is not None
             self._detector.setInputSize((w, h))
             _, faces = self._detector.detect(img)
             if faces is None or len(faces) == 0:
@@ -234,6 +279,9 @@ class FaceEngine:
 
             # Pilih wajah terbesar agar fokus pada subjek utama
             best_face = max(faces, key=lambda f: float(f[2] * f[3]))
+
+        with self._rec_lock:
+            assert self._recognizer is not None
             aligned = self._recognizer.alignCrop(img, best_face)
             feat = self._recognizer.feature(aligned).copy()
 
