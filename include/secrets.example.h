@@ -23,6 +23,8 @@ static constexpr size_t WIFI_COUNT = sizeof(WIFI_LIST) / sizeof(WIFI_LIST[0]);
 
 // Harus sama persis dengan "cam_token" di /home/farrel/iot-cctv/secrets/config.json
 #define SECRET_CAM_TOKEN   "ganti-dengan-token-acak-panjang"
+// PIN cadangan awal (6 digit) sebelum sinkronisasi hash NVS dari fvault
+#define SECRET_DOOR_PIN    "654321"
 
 // Konfigurasi WireGuard + UDP video streaming (Cara 2)
 #define SECRET_WG_ENABLE            1

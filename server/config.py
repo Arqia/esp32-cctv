@@ -31,6 +31,14 @@ def _load_or_create_secret(path: Path) -> str:
     return val
 
 
+def _parse_chat_ids(raw_val: object) -> tuple[str, ...]:
+    if isinstance(raw_val, list):
+        return tuple(str(x).strip() for x in raw_val if str(x).strip())
+    if isinstance(raw_val, str):
+        return tuple(part.strip() for part in raw_val.split(",") if part.strip())
+    return ()
+
+
 @dataclass(frozen=True)
 class Settings:
     base_dir: Path
@@ -49,6 +57,7 @@ class Settings:
     wg_endpoint: str
     enable_tunnel: bool
     dashboard_pin: str
+    door_pin: str
     cam_token: str
     session_secret: str
     mqtt_host: str
@@ -61,6 +70,14 @@ class Settings:
     max_snapshots: int
     face_score_threshold: float
     face_match_threshold: float
+    face_unlock_hold_sec: float
+    face_unlock_grace_sec: float
+    door_unlock_duration_sec: int
+    face_retrigger_cooldown_sec: float
+    telegram_enabled: bool
+    telegram_bot_token: str
+    telegram_chat_ids: tuple[str, ...]
+    intruder_notify_cooldown_sec: float
 
 
 def load_settings(base_dir: Path | None = None) -> Settings:
@@ -85,6 +102,8 @@ def load_settings(base_dir: Path | None = None) -> Settings:
         d.mkdir(parents=True, exist_ok=True)
 
     session_secret = get("session_secret") or _load_or_create_secret(secrets_dir / "session.key")
+    chat_ids_env = os.environ.get("IOT_CCTV_TELEGRAM_CHAT_IDS")
+    chat_ids = _parse_chat_ids(chat_ids_env if chat_ids_env is not None else raw.get("telegram_chat_ids", []))
 
     return Settings(
         base_dir=root,
@@ -103,6 +122,7 @@ def load_settings(base_dir: Path | None = None) -> Settings:
         wg_endpoint=get("wg_endpoint", ""),
         enable_tunnel=get("enable_tunnel", "false").lower() in ("1", "true", "yes"),
         dashboard_pin=get("dashboard_pin", "123456"),
+        door_pin=get("door_pin", "654321"),
         cam_token=get("cam_token", "dev-cam-token"),
         session_secret=session_secret,
         mqtt_host=get("mqtt_host", ""),
@@ -115,4 +135,12 @@ def load_settings(base_dir: Path | None = None) -> Settings:
         max_snapshots=int(get("max_snapshots", "500")),
         face_score_threshold=float(get("face_score_threshold", "0.68")),
         face_match_threshold=float(get("face_match_threshold", "0.363")),
+        face_unlock_hold_sec=float(get("face_unlock_hold_sec", "3.0")),
+        face_unlock_grace_sec=float(get("face_unlock_grace_sec", "0.5")),
+        door_unlock_duration_sec=int(get("door_unlock_duration_sec", "5")),
+        face_retrigger_cooldown_sec=float(get("face_retrigger_cooldown_sec", "10.0")),
+        telegram_enabled=get("telegram_enabled", "false").lower() in ("1", "true", "yes"),
+        telegram_bot_token=get("telegram_bot_token", ""),
+        telegram_chat_ids=chat_ids,
+        intruder_notify_cooldown_sec=float(get("intruder_notify_cooldown_sec", "30.0")),
     )

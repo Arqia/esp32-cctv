@@ -8,7 +8,7 @@ import paho.mqtt.client as mqtt
 
 
 class MqttBridge:
-    """Thin Paho-MQTT bridge for ESP32-D commands, telemetry, and tunnel discovery."""
+    """Thin Paho-MQTT bridge for ESP32-D Smart Door commands, events, and config."""
 
     def __init__(
         self,
@@ -19,13 +19,16 @@ class MqttBridge:
         use_tls: bool,
         prefix: str,
         on_status: Callable[[dict], None],
+        on_door_event: Callable[[dict], None] | None = None,
     ) -> None:
         self.host = host.strip()
         self.port = port
         self.prefix = prefix.strip("/")
         self.on_status = on_status
+        self.on_door_event = on_door_event
         self.connected = False
         self._last_tunnel_url: str | None = None
+        self._last_door_pin: dict[str, str] | None = None
         self._client: mqtt.Client | None = None
 
         if not self.host:
@@ -33,7 +36,7 @@ class MqttBridge:
 
         client = mqtt.Client(
             callback_api_version=mqtt.CallbackAPIVersion.VERSION2,
-            client_id=f"fvault-iot-cctv",
+            client_id="fvault-iot-cctv",
         )
         if username:
             client.username_pw_set(username, password)
@@ -61,8 +64,11 @@ class MqttBridge:
         self.connected = not reason_code.is_failure
         if self.connected:
             client.subscribe(f"{self.prefix}/status", qos=1)
+            client.subscribe(f"{self.prefix}/door/event", qos=1)
             if self._last_tunnel_url:
                 self.publish_tunnel_url(self._last_tunnel_url)
+            if self._last_door_pin:
+                self.publish_door_pin(self._last_door_pin["salt"], self._last_door_pin["hash"])
 
     def _handle_disconnect(self, client, userdata, disconnect_flags, reason_code, properties) -> None:
         self.connected = False
@@ -72,17 +78,34 @@ class MqttBridge:
             payload = json.loads(msg.payload.decode("utf-8"))
         except Exception:
             return
-        if isinstance(payload, dict):
-            self.on_status(payload)
+        if not isinstance(payload, dict):
+            return
+        if msg.topic == f"{self.prefix}/door/event":
+            if self.on_door_event is not None:
+                self.on_door_event(payload)
+            return
+        self.on_status(payload)
 
-    def publish_cmd(self, payload: dict) -> bool:
+    def publish_door_cmd(self, payload: dict) -> bool:
         if self._client is None or not self.connected:
             return False
         self._client.publish(
-            f"{self.prefix}/cmd",
+            f"{self.prefix}/door/cmd",
             json.dumps(payload),
             qos=1,
             retain=False,
+        )
+        return True
+
+    def publish_door_pin(self, salt: str, pin_hash: str) -> bool:
+        self._last_door_pin = {"salt": salt, "hash": pin_hash}
+        if self._client is None or not self.connected:
+            return False
+        self._client.publish(
+            f"{self.prefix}/config/door_pin",
+            json.dumps(self._last_door_pin),
+            qos=1,
+            retain=True,
         )
         return True
 

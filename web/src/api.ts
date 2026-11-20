@@ -5,16 +5,32 @@ export interface DetectionItem {
   box: [number, number, number, number];
 }
 
+export type EventStatus =
+  | "Known"
+  | "Intruder"
+  | "Bell"
+  | "PinOk"
+  | "PinLockout"
+  | "RemoteUnlock"
+  | "DeviceStatus";
+
 export interface SystemStatus {
   camOnline: boolean;
   esp32dOnline: boolean;
   mqttConnected: boolean;
+  telegramConfigured: boolean;
   fps: number;
   inferMs: number;
-  mode: "AUTO" | "MANUAL";
-  pan: number;
-  tilt: number;
+  locked: boolean;
+  unlockRemainingSec: number;
+  alarm: boolean;
+  lockoutSec: number;
+  expression: string;
   flash: boolean;
+  offlinePinReady: boolean;
+  faceState: string;
+  faceVerifyLabel: string;
+  faceProgressPct: number;
   tunnelUrl: string;
   detections: DetectionItem[];
 }
@@ -29,7 +45,7 @@ export interface EnrolledFace {
 export interface DetectionEvent {
   id: number;
   label: string;
-  status: "Known" | "Intruder";
+  status: EventStatus;
   score: number;
   snapshotUrl: string;
   createdAt: string;
@@ -57,12 +73,27 @@ export const api = {
     }),
   logout: () => requestJson<{ ok: boolean }>("/api/auth/logout", { method: "POST" }),
   getStatus: () => requestJson<SystemStatus>("/api/status"),
-  sendControl: (payload: { mode?: "AUTO" | "MANUAL"; pan?: number; tilt?: number; flash?: boolean }) =>
-    requestJson<{ ok: boolean }>("/api/control", {
+  unlockDoor: () => requestJson<{ ok: boolean; sent: boolean }>("/api/door/unlock", { method: "POST" }),
+  lockDoor: () => requestJson<{ ok: boolean; sent: boolean }>("/api/door/lock", { method: "POST" }),
+  setAlarm: (enabled: boolean) =>
+    requestJson<{ ok: boolean; sent: boolean; alarm: boolean }>("/api/door/alarm", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
+      body: JSON.stringify({ enabled }),
     }),
+  setFlash: (enabled: boolean) =>
+    requestJson<{ ok: boolean; sent: boolean; flash: boolean }>("/api/door/flash", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ enabled }),
+    }),
+  updateDoorPin: (pin: string) =>
+    requestJson<{ ok: boolean; published: boolean }>("/api/door/pin", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ pin }),
+    }),
+  testTelegram: () => requestJson<{ ok: boolean; message: string }>("/api/telegram/test", { method: "POST" }),
   listFaces: () => requestJson<{ faces: EnrolledFace[] }>("/api/faces"),
   enrollFace: (formData: FormData) =>
     requestJson<{ face: EnrolledFace }>("/api/faces", {
@@ -70,7 +101,7 @@ export const api = {
       body: formData,
     }),
   deleteFace: (id: number) => requestJson<{ ok: boolean }>(`/api/faces/${id}`, { method: "DELETE" }),
-  listEvents: (status?: "Known" | "Intruder") => {
+  listEvents: (status?: EventStatus) => {
     const q = status ? `?status=${encodeURIComponent(status)}&limit=50` : "?limit=50";
     return requestJson<{ events: DetectionEvent[] }>(`/api/events${q}`);
   },

@@ -1,17 +1,18 @@
 from __future__ import annotations
 
 import asyncio
+from collections import defaultdict, deque
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import asynccontextmanager
 import hashlib
 import hmac
 import os
+from pathlib import Path
+import secrets
 import socket
 import struct
 import threading
 import time
-from collections import defaultdict, deque
-from contextlib import asynccontextmanager
-from pathlib import Path
 from typing import Any
 
 from fastapi import (
@@ -34,6 +35,7 @@ from pydantic import BaseModel
 from config import Settings, load_settings
 from db import Database
 from mqtt_bridge import MqttBridge
+from telegram_bot import TelegramBot
 from vision import DetectionResult, FaceEngine
 
 SESSION_COOKIE = "iot_cctv_session"
@@ -44,6 +46,10 @@ UDP_VERSION = 1
 UDP_MAX_CHUNKS = 128
 UDP_MAX_IN_FLIGHT = 4
 UDP_FRAME_TIMEOUT_SEC = 0.4
+
+
+def hash_door_pin(pin: str, salt: str) -> str:
+    return hashlib.sha256(f"{salt}:{pin}".encode("utf-8")).hexdigest()
 
 
 class UdpFrameAssembler:
@@ -95,6 +101,56 @@ class UdpFrameAssembler:
         return jpeg
 
 
+class FaceHoldTracker:
+    """Track continuous Known face presence for auto-unlock with brief dropout grace."""
+
+    def __init__(self, hold_sec: float = 3.0, grace_sec: float = 0.5, cooldown_sec: float = 10.0) -> None:
+        self.hold_sec = max(0.1, hold_sec)
+        self.grace_sec = max(0.0, grace_sec)
+        self.cooldown_sec = max(0.0, cooldown_sec)
+        self._label: str | None = None
+        self._start_ts: float = 0.0
+        self._last_seen_ts: float = 0.0
+        self._cooldowns: dict[str, float] = {}
+
+    def update(self, detections: list[DetectionResult], now: float) -> tuple[str, str, int, bool]:
+        known = [d for d in detections if d.status == "Known"]
+        if known:
+            best = max(known, key=lambda d: d.score)
+            label = best.label
+            last_unlock = self._cooldowns.get(label, -1e9)
+            if now - last_unlock < self.cooldown_sec:
+                self._label = None
+                return "known", label, 100, False
+
+            if self._label == label and (now - self._last_seen_ts) <= self.grace_sec:
+                self._last_seen_ts = now
+            else:
+                self._label = label
+                self._start_ts = now
+                self._last_seen_ts = now
+
+            elapsed = now - self._start_ts
+            pct = min(100, round((elapsed / self.hold_sec) * 100))
+            if elapsed >= self.hold_sec:
+                self._cooldowns[label] = now
+                self._label = None
+                return "known", label, 100, True
+            return "verifying", label, pct, False
+
+        # Toleransi kedip singkat agar 1-2 frame blur tidak mereset hitungan 3 detik
+        if self._label is not None and (now - self._last_seen_ts) <= self.grace_sec:
+            elapsed = self._last_seen_ts - self._start_ts
+            pct = min(100, round((elapsed / self.hold_sec) * 100))
+            return "verifying", self._label, pct, False
+
+        self._label = None
+        intruder = [d for d in detections if d.status == "Intruder"]
+        if intruder:
+            return "intruder", intruder[0].label, 0, False
+        return "idle", "", 0, False
+
+
 def _discover_stun_ip(timeout: float = 2.5) -> str:
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
@@ -119,11 +175,12 @@ class LoginBody(BaseModel):
     pin: str
 
 
-class ControlBody(BaseModel):
-    mode: str | None = None
-    pan: int | None = None
-    tilt: int | None = None
-    flash: bool | None = None
+class ToggleBody(BaseModel):
+    enabled: bool
+
+
+class DoorPinBody(BaseModel):
+    pin: str
 
 
 class TunnelBody(BaseModel):
@@ -149,7 +206,11 @@ def _verify_session(secret: str, token: str | None) -> bool:
     return hmac.compare_digest(token, expected)
 
 
-def create_app(settings: Settings | None = None, engine: FaceEngine | None = None) -> FastAPI:
+def create_app(
+    settings: Settings | None = None,
+    engine: FaceEngine | None = None,
+    telegram_bot: TelegramBot | None = None,
+) -> FastAPI:
     cfg = settings or load_settings()
     db = Database(cfg.db_path, cfg.faces_dir, cfg.snapshots_dir)
     face_engine = engine or FaceEngine(
@@ -157,6 +218,14 @@ def create_app(settings: Settings | None = None, engine: FaceEngine | None = Non
         score_threshold=cfg.face_score_threshold,
         match_threshold=cfg.face_match_threshold,
     )
+
+    pin_salt = db.get_kv("door_pin_salt")
+    pin_hash = db.get_kv("door_pin_hash")
+    if not pin_salt or not pin_hash:
+        pin_salt = secrets.token_hex(8)
+        pin_hash = hash_door_pin(cfg.door_pin, pin_salt)
+        db.set_kv("door_pin_salt", pin_salt)
+        db.set_kv("door_pin_hash", pin_hash)
 
     state: dict[str, Any] = {
         "latest_raw_jpeg": None,
@@ -168,12 +237,21 @@ def create_app(settings: Settings | None = None, engine: FaceEngine | None = Non
         "latest_detections": [],
         "esp32d": {
             "online": False,
-            "mode": "AUTO",
-            "pan": 90,
-            "tilt": 90,
+            "locked": True,
+            "unlockRemainingSec": 0,
+            "alarm": False,
+            "lockoutSec": 0,
+            "expression": "IDLE",
             "flash": False,
+            "offlinePinReady": False,
             "lastSeen": 0.0,
         },
+        "face_state": "idle",
+        "face_label": "",
+        "face_progress_pct": 0,
+        "last_face_cmd_ts": 0.0,
+        "last_face_cmd_sig": ("idle", "", 0),
+        "last_intruder_tg_ts": 0.0,
         "tunnel_url": "",
         "cooldowns": {},
         "login_failures": defaultdict(list),
@@ -189,6 +267,11 @@ def create_app(settings: Settings | None = None, engine: FaceEngine | None = Non
     main_loop: asyncio.AbstractEventLoop | None = None
     assembler = UdpFrameAssembler(cfg.cam_token)
     udp_queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=1)
+    face_tracker = FaceHoldTracker(
+        hold_sec=cfg.face_unlock_hold_sec,
+        grace_sec=cfg.face_unlock_grace_sec,
+        cooldown_sec=cfg.face_retrigger_cooldown_sec,
+    )
     ingest_stats: dict[str, Any] = {
         "proc_count": 0,
         "dropped": 0,
@@ -197,6 +280,41 @@ def create_app(settings: Settings | None = None, engine: FaceEngine | None = Non
         "last_perf_mono": time.monotonic(),
         "prev_det_sig": (),
     }
+
+    def _schedule_broadcast() -> None:
+        if main_loop is not None and main_loop.is_running():
+            asyncio.run_coroutine_threadsafe(broadcast_status(), main_loop)
+
+    def _submit_event(label: str, status: str, score: float, jpeg: bytes | None) -> None:
+        state["last_db_future"] = db_pool.submit(
+            db.record_event, label, status, score, jpeg, cfg.max_snapshots
+        )
+
+    def build_status_snapshot() -> dict:
+        now = time.time()
+        cam_online = (now - float(state["last_frame_ts"])) < 4.0
+        d = state["esp32d"]
+        d_online = bool(d["online"]) and (now - float(d["lastSeen"])) < 10.0
+        return {
+            "camOnline": cam_online,
+            "esp32dOnline": d_online,
+            "mqttConnected": mqtt_bridge.connected,
+            "telegramConfigured": tg_bot.configured,
+            "fps": round(float(state["fps"]), 1),
+            "inferMs": round(float(state["infer_ms"]), 1),
+            "locked": bool(d["locked"]),
+            "unlockRemainingSec": int(d["unlockRemainingSec"]),
+            "alarm": bool(d["alarm"]),
+            "lockoutSec": int(d["lockoutSec"]),
+            "expression": str(d["expression"]),
+            "flash": bool(d["flash"]),
+            "offlinePinReady": bool(d["offlinePinReady"]),
+            "faceState": str(state["face_state"]),
+            "faceVerifyLabel": str(state["face_label"]),
+            "faceProgressPct": int(state["face_progress_pct"]),
+            "tunnelUrl": state["tunnel_url"],
+            "detections": state["latest_detections"],
+        }
 
     async def broadcast_status() -> None:
         if not ui_clients:
@@ -211,20 +329,159 @@ def create_app(settings: Settings | None = None, engine: FaceEngine | None = Non
         for ws in dead:
             ui_clients.discard(ws)
 
+    def _trigger_unlock(source: str, label: str, log_event: bool = True) -> bool:
+        d = state["esp32d"]
+        d["locked"] = False
+        d["unlockRemainingSec"] = cfg.door_unlock_duration_sec
+        d["expression"] = "UNLOCKED"
+        sent = mqtt_bridge.publish_door_cmd(
+            {
+                "action": "unlock",
+                "source": source,
+                "label": label,
+                "durationSec": cfg.door_unlock_duration_sec,
+            }
+        )
+        if log_event:
+            ev_status = "Known" if source == "face" else "RemoteUnlock"
+            _submit_event(label, ev_status, 1.0, state["latest_annotated_jpeg"])
+            tg_bot.notify(f"Pintu TERBUKA ({cfg.door_unlock_duration_sec} dtk) — {label} [{source}].")
+        _schedule_broadcast()
+        return sent
+
+    def _trigger_lock() -> bool:
+        d = state["esp32d"]
+        d["locked"] = True
+        d["unlockRemainingSec"] = 0
+        d["expression"] = "IDLE"
+        sent = mqtt_bridge.publish_door_cmd({"action": "lock"})
+        _schedule_broadcast()
+        return sent
+
+    def _trigger_alarm(enabled: bool) -> bool:
+        d = state["esp32d"]
+        d["alarm"] = enabled
+        sent = mqtt_bridge.publish_door_cmd({"action": "alarm", "enabled": enabled})
+        _schedule_broadcast()
+        return sent
+
+    def _trigger_deny() -> bool:
+        d = state["esp32d"]
+        d["expression"] = "ACCESS_DENIED"
+        sent = mqtt_bridge.publish_door_cmd({"action": "deny", "reason": "Ditolak pemilik"})
+        _schedule_broadcast()
+        return sent
+
+    def _update_door_pin(new_pin: str) -> bool:
+        clean = new_pin.strip()
+        if len(clean) != 6 or not clean.isdigit():
+            raise ValueError("PIN pintu harus tepat 6 digit angka")
+        new_salt = secrets.token_hex(8)
+        new_hash = hash_door_pin(clean, new_salt)
+        db.set_kv("door_pin_salt", new_salt)
+        db.set_kv("door_pin_hash", new_hash)
+        return mqtt_bridge.publish_door_pin(new_salt, new_hash)
+
     def on_mqtt_status(msg: dict) -> None:
         d = state["esp32d"]
         d["online"] = True
         d["lastSeen"] = time.time()
-        if msg.get("mode") in ("AUTO", "MANUAL"):
-            d["mode"] = msg["mode"]
-        if isinstance(msg.get("pan"), (int, float)):
-            d["pan"] = int(msg["pan"])
-        if isinstance(msg.get("tilt"), (int, float)):
-            d["tilt"] = int(msg["tilt"])
+        if isinstance(msg.get("locked"), bool):
+            d["locked"] = msg["locked"]
+        if isinstance(msg.get("unlockRemainingSec"), (int, float)):
+            d["unlockRemainingSec"] = max(0, int(msg["unlockRemainingSec"]))
+        if isinstance(msg.get("alarm"), bool):
+            d["alarm"] = msg["alarm"]
+        if isinstance(msg.get("lockoutSec"), (int, float)):
+            d["lockoutSec"] = max(0, int(msg["lockoutSec"]))
+        if isinstance(msg.get("expression"), str) and msg["expression"]:
+            d["expression"] = msg["expression"]
         if isinstance(msg.get("flash"), bool):
             d["flash"] = msg["flash"]
-        if main_loop is not None and main_loop.is_running():
-            asyncio.run_coroutine_threadsafe(broadcast_status(), main_loop)
+        if isinstance(msg.get("offlinePinReady"), bool):
+            d["offlinePinReady"] = msg["offlinePinReady"]
+        _schedule_broadcast()
+
+    def on_door_event(msg: dict) -> None:
+        ev = str(msg.get("event", "")).strip()
+        snap = state["latest_annotated_jpeg"] or state["latest_raw_jpeg"]
+        if ev == "bell":
+            state["esp32d"]["expression"] = "BELL_RINGING"
+            _submit_event("Bel Pintu Ditekan", "Bell", 0.0, snap)
+            tg_bot.notify(
+                "Bel pintu ditekan! Cek tamu di depan pintu.",
+                photo_jpeg=snap,
+                buttons=[[("Buka Pintu", "door:unlock"), ("Tolak", "door:deny")]],
+            )
+        elif ev == "pin_ok":
+            state["esp32d"]["locked"] = False
+            state["esp32d"]["expression"] = "UNLOCKED"
+            _submit_event("PIN Pintu Benar", "PinOk", 1.0, snap)
+            tg_bot.notify("Pintu TERBUKA melalui Keypad PIN.")
+        elif ev == "pin_lockout":
+            state["esp32d"]["alarm"] = True
+            state["esp32d"]["lockoutSec"] = 30
+            state["esp32d"]["expression"] = "LOCKOUT"
+            _submit_event("Salah PIN 3x (Lockout 30 dtk)", "PinLockout", 0.0, snap)
+            tg_bot.notify(
+                "PERINGATAN: Salah PIN 3x berturut-turut! Keypad dikunci 30 detik & alarm aktif.",
+                photo_jpeg=snap,
+                buttons=[[("Matikan Alarm", "door:alarm_off")]],
+            )
+        elif ev == "unlocked":
+            state["esp32d"]["locked"] = False
+        elif ev == "locked":
+            state["esp32d"]["locked"] = True
+            state["esp32d"]["unlockRemainingSec"] = 0
+        _schedule_broadcast()
+
+    def on_telegram_action(action: str, arg: str, _chat_id: str) -> tuple[str, bytes | None]:
+        if action == "status":
+            st = build_status_snapshot()
+            lock_txt = "TERKUNCI" if st["locked"] else f"TERBUKA ({st['unlockRemainingSec']}s)"
+            return (
+                f"Status Smart Door:\n"
+                f"- Pintu: {lock_txt}\n"
+                f"- Ekspresi: {st['expression']}\n"
+                f"- Alarm: {'NYALA' if st['alarm'] else 'Mati'}\n"
+                f"- CAM: {'Online' if st['camOnline'] else 'Offline'} ({st['fps']} FPS)\n"
+                f"- ESP32-D: {'Online' if st['esp32dOnline'] else 'Offline'}",
+                None,
+            )
+        if action == "snapshot":
+            snap = state["latest_annotated_jpeg"] or state["latest_raw_jpeg"]
+            if not snap:
+                return "Belum ada frame aktif dari ESP32-CAM.", None
+            return "Snapshot terbaru dari kamera depan:", snap
+        if action == "unlock":
+            _trigger_unlock("telegram", "Remote Telegram", log_event=True)
+            return f"Perintah BUKA PINTU ({cfg.door_unlock_duration_sec} detik) dikirim.", None
+        if action == "lock":
+            _trigger_lock()
+            return "Perintah KUNCI PINTU dikirim.", None
+        if action == "deny":
+            _trigger_deny()
+            return "Akses ditolak; layar robot menampilkan penolakan.", None
+        if action == "alarm":
+            low = arg.lower().strip()
+            if low in ("off", "0", "stop", "mati"):
+                _trigger_alarm(False)
+                return "Alarm dimatikan.", None
+            if low in ("on", "1", "nyala"):
+                _trigger_alarm(True)
+                return "Alarm dinyalakan (auto-stop 30 detik).", None
+            next_state = not bool(state["esp32d"]["alarm"])
+            _trigger_alarm(next_state)
+            return ("Alarm dinyalakan." if next_state else "Alarm dimatikan."), None
+        if action == "setpin":
+            try:
+                _update_door_pin(arg)
+            except ValueError as exc:
+                return str(exc), None
+            return "PIN pintu 6 digit berhasil diperbarui dan disinkronkan ke ESP32-D.", None
+        if action == "ignore":
+            return "Diabaikan.", None
+        return "Perintah tidak dikenali.", None
 
     mqtt_bridge = MqttBridge(
         host=cfg.mqtt_host,
@@ -234,26 +491,14 @@ def create_app(settings: Settings | None = None, engine: FaceEngine | None = Non
         use_tls=cfg.mqtt_tls,
         prefix=cfg.mqtt_prefix,
         on_status=on_mqtt_status,
+        on_door_event=on_door_event,
     )
-
-    def build_status_snapshot() -> dict:
-        now = time.time()
-        cam_online = (now - float(state["last_frame_ts"])) < 4.0
-        d = state["esp32d"]
-        d_online = bool(d["online"]) and (now - float(d["lastSeen"])) < 10.0
-        return {
-            "camOnline": cam_online,
-            "esp32dOnline": d_online,
-            "mqttConnected": mqtt_bridge.connected,
-            "fps": round(float(state["fps"]), 1),
-            "inferMs": round(float(state["infer_ms"]), 1),
-            "mode": d["mode"],
-            "pan": d["pan"],
-            "tilt": d["tilt"],
-            "flash": d["flash"],
-            "tunnelUrl": state["tunnel_url"],
-            "detections": state["latest_detections"],
-        }
+    tg_bot = telegram_bot or TelegramBot(
+        token=cfg.telegram_bot_token,
+        chat_ids=cfg.telegram_chat_ids,
+        enabled=cfg.telegram_enabled,
+        on_action=on_telegram_action,
+    )
 
     def require_auth(request: Request) -> None:
         if not _verify_session(cfg.session_secret, request.cookies.get(SESSION_COOKIE)):
@@ -293,6 +538,46 @@ def create_app(settings: Settings | None = None, engine: FaceEngine | None = Non
         ]
 
         _maybe_log_detections(detections, annotated, now, cfg, db, state, db_pool)
+
+        # Evaluasi tahan wajah Known 3 detik + update ekspresi ESP32-D + alert Intruder Telegram
+        f_state, f_label, f_pct, should_unlock = face_tracker.update(detections, now_rx)
+        state["face_state"] = f_state
+        state["face_label"] = f_label
+        state["face_progress_pct"] = f_pct
+
+        if should_unlock:
+            _trigger_unlock("face", f_label, log_event=False)
+            tg_bot.notify(
+                f"Pintu TERBUKA otomatis ({cfg.door_unlock_duration_sec} dtk) — Wajah terdaftar: {f_label}.",
+                photo_jpeg=annotated,
+            )
+
+        rounded_pct = (f_pct // 10) * 10
+        sig = (f_state, f_label, rounded_pct)
+        if sig != state["last_face_cmd_sig"] and (
+            sig[0] != state["last_face_cmd_sig"][0] or (now_rx - float(state["last_face_cmd_ts"])) >= 0.35
+        ):
+            state["last_face_cmd_sig"] = sig
+            state["last_face_cmd_ts"] = now_rx
+            mqtt_bridge.publish_door_cmd(
+                {
+                    "action": "face_state",
+                    "state": f_state,
+                    "label": f_label,
+                    "progressPct": f_pct,
+                }
+            )
+
+        if f_state == "intruder" and (now - float(state["last_intruder_tg_ts"])) >= cfg.intruder_notify_cooldown_sec:
+            state["last_intruder_tg_ts"] = now
+            tg_bot.notify(
+                "PERINGATAN: Wajah tidak dikenal (Intruder) terdeteksi di depan pintu.",
+                photo_jpeg=annotated,
+                buttons=[
+                    [("Buka Pintu", "door:unlock"), ("Bunyikan Alarm", "door:alarm_on")],
+                    [("Abaikan", "door:ignore")],
+                ],
+            )
 
         for q in list(stream_queues):
             if q.full():
@@ -351,11 +636,45 @@ def create_app(settings: Settings | None = None, engine: FaceEngine | None = Non
             jpeg = await udp_queue.get()
             await ingest_frame(jpeg)
 
+    async def _device_monitor() -> None:
+        seen_cam = False
+        seen_esp32d = False
+        prev_cam = False
+        prev_esp32d = False
+        while True:
+            await asyncio.sleep(5.0)
+            snap = build_status_snapshot()
+            cam_now = bool(snap["camOnline"])
+            d_now = bool(snap["esp32dOnline"])
+            if cam_now:
+                if seen_cam and not prev_cam:
+                    _submit_event("ESP32-CAM Online", "DeviceStatus", 1.0, None)
+                    tg_bot.notify("Perangkat ESP32-CAM kembali ONLINE.")
+                seen_cam = True
+            elif seen_cam and prev_cam:
+                _submit_event("ESP32-CAM Offline", "DeviceStatus", 0.0, None)
+                tg_bot.notify("PERINGATAN: ESP32-CAM terputus (OFFLINE).")
+
+            if d_now:
+                if seen_esp32d and not prev_esp32d:
+                    _submit_event("ESP32-D Online", "DeviceStatus", 1.0, None)
+                    tg_bot.notify("Perangkat ESP32-D (Smart Door) kembali ONLINE.")
+                seen_esp32d = True
+            elif seen_esp32d and prev_esp32d:
+                _submit_event("ESP32-D Offline", "DeviceStatus", 0.0, None)
+                tg_bot.notify("PERINGATAN: ESP32-D (Smart Door) terputus (OFFLINE).")
+
+            prev_cam = cam_now
+            prev_esp32d = d_now
+
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         nonlocal main_loop
         main_loop = asyncio.get_running_loop()
+        mqtt_bridge.publish_door_pin(pin_salt, pin_hash)
         mqtt_bridge.start()
+        tg_bot.start()
+
         udp_transport = None
         udp_worker_task = None
         if cfg.udp_port >= 0:
@@ -367,6 +686,8 @@ def create_app(settings: Settings | None = None, engine: FaceEngine | None = Non
             app.state.udp_port = sock.getsockname()[1] if sock else cfg.udp_port
             udp_worker_task = asyncio.create_task(_udp_worker())
 
+        monitor_task = asyncio.create_task(_device_monitor())
+
         if cfg.mqtt_host and not cfg.enable_tunnel:
             def _publish_wg() -> None:
                 ep = cfg.wg_endpoint or _discover_stun_ip()
@@ -374,8 +695,7 @@ def create_app(settings: Settings | None = None, engine: FaceEngine | None = Non
                     url = f"wg://{ep}:{cfg.wg_port}"
                     state["tunnel_url"] = url
                     mqtt_bridge.publish_tunnel_url(url)
-                    if main_loop is not None and main_loop.is_running():
-                        asyncio.run_coroutine_threadsafe(broadcast_status(), main_loop)
+                    _schedule_broadcast()
 
             threading.Thread(target=_publish_wg, daemon=True).start()
 
@@ -384,6 +704,11 @@ def create_app(settings: Settings | None = None, engine: FaceEngine | None = Non
         except Exception as exc:
             print(f"[WARN] Gagal memuat model ONNX saat startup: {exc}")
         yield
+        monitor_task.cancel()
+        try:
+            await monitor_task
+        except asyncio.CancelledError:
+            pass
         if udp_transport is not None:
             udp_transport.close()
         if udp_worker_task is not None:
@@ -392,15 +717,17 @@ def create_app(settings: Settings | None = None, engine: FaceEngine | None = Non
                 await udp_worker_task
             except asyncio.CancelledError:
                 pass
+        tg_bot.stop()
         mqtt_bridge.stop()
         db_pool.shutdown(wait=True)
 
-    app = FastAPI(title="IoT Smart CCTV", lifespan=lifespan)
+    app = FastAPI(title="IoT Smart CCTV & Smart Door", lifespan=lifespan)
     app.state.settings = cfg
     app.state.db = db
     app.state.engine = face_engine
     app.state.state = state
     app.state.mqtt = mqtt_bridge
+    app.state.telegram = tg_bot
     app.state.udp_port = cfg.udp_port
 
     @app.get("/api/health")
@@ -445,7 +772,6 @@ def create_app(settings: Settings | None = None, engine: FaceEngine | None = Non
 
     @app.post("/internal/tunnel-url")
     async def set_tunnel_url(body: TunnelBody, request: Request) -> dict:
-        # Hanya izinkan panggilan langsung dari localhost (bukan melalui reverse proxy/tunnel)
         client_host = request.client.host if request.client else ""
         if client_host not in ("127.0.0.1", "::1") or "cf-connecting-ip" in request.headers:
             raise HTTPException(status_code=403, detail="Forbidden")
@@ -461,36 +787,42 @@ def create_app(settings: Settings | None = None, engine: FaceEngine | None = Non
     def get_status() -> dict:
         return build_status_snapshot()
 
-    @app.post("/api/control", dependencies=[Depends(require_auth)])
-    async def post_control(body: ControlBody) -> dict:
-        cmd: dict[str, Any] = {}
-        d = state["esp32d"]
-        if body.mode in ("AUTO", "MANUAL"):
-            cmd["mode"] = body.mode
-            d["mode"] = body.mode
-        if body.pan is not None:
-            pan = max(20, min(160, body.pan))
-            cmd["pan"] = pan
-            d["pan"] = pan
-            if "mode" not in cmd:
-                cmd["mode"] = "MANUAL"
-                d["mode"] = "MANUAL"
-        if body.tilt is not None:
-            tilt = max(35, min(135, body.tilt))
-            cmd["tilt"] = tilt
-            d["tilt"] = tilt
-            if "mode" not in cmd:
-                cmd["mode"] = "MANUAL"
-                d["mode"] = "MANUAL"
-        if body.flash is not None:
-            cmd["flash"] = body.flash
-            d["flash"] = body.flash
-        if not cmd:
-            raise HTTPException(status_code=400, detail="Perintah kontrol kosong")
+    @app.post("/api/door/unlock", dependencies=[Depends(require_auth)])
+    async def door_unlock() -> dict:
+        sent = _trigger_unlock("web", "Remote Web Dashboard", log_event=True)
+        return {"ok": True, "sent": sent}
 
-        sent = mqtt_bridge.publish_cmd(cmd)
+    @app.post("/api/door/lock", dependencies=[Depends(require_auth)])
+    async def door_lock() -> dict:
+        sent = _trigger_lock()
+        return {"ok": True, "sent": sent}
+
+    @app.post("/api/door/alarm", dependencies=[Depends(require_auth)])
+    async def door_alarm(body: ToggleBody) -> dict:
+        sent = _trigger_alarm(body.enabled)
+        return {"ok": True, "sent": sent, "alarm": body.enabled}
+
+    @app.post("/api/door/flash", dependencies=[Depends(require_auth)])
+    async def door_flash(body: ToggleBody) -> dict:
+        state["esp32d"]["flash"] = body.enabled
+        sent = mqtt_bridge.publish_door_cmd({"action": "flash", "enabled": body.enabled})
         await broadcast_status()
-        return {"ok": True, "sent": sent, "cmd": cmd}
+        return {"ok": True, "sent": sent, "flash": body.enabled}
+
+    @app.post("/api/door/pin", dependencies=[Depends(require_auth)])
+    async def update_door_pin(body: DoorPinBody) -> dict:
+        try:
+            published = _update_door_pin(body.pin)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"ok": True, "published": published}
+
+    @app.post("/api/telegram/test", dependencies=[Depends(require_auth)])
+    async def telegram_test() -> dict:
+        ok, message = await asyncio.to_thread(tg_bot.send_test)
+        if not ok:
+            raise HTTPException(status_code=400, detail=message)
+        return {"ok": True, "message": message}
 
     @app.get("/api/faces", dependencies=[Depends(require_auth)])
     def list_faces() -> dict:
@@ -656,7 +988,6 @@ def _maybe_log_detections(
         last_ts = cooldowns.get(key, 0.0)
         if now - last_ts >= cfg.cooldown_sec:
             cooldowns[key] = now
-            # Tulis snapshot/SQLite di thread terpisah agar I/O disk tidak menahan stream video.
             state["last_db_future"] = db_pool.submit(
                 db.record_event, det.label, det.status, det.score, annotated_jpeg, cfg.max_snapshots
             )

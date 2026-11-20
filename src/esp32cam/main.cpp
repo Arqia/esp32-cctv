@@ -5,7 +5,6 @@
 #include <WireGuard-ESP32.h>
 #include <esp_camera.h>
 #include <esp_heap_caps.h>
-#include <esp_jpg_decode.h>
 #include <esp_system.h>
 #include <esp_wifi.h>
 #include <lwip/netif.h>
@@ -40,14 +39,7 @@ static constexpr uint8_t PIN_FLASH_LED = 4;
 static constexpr uint8_t PIN_UART_RX = 15; // Terhubung ke ESP32-D TX2 (GPIO 17)
 static constexpr uint8_t PIN_UART_TX = 14; // Terhubung ke ESP32-D RX2 (GPIO 16)
 
-// JPG_SCALE_8X menghasilkan maksimum 80x60 grid untuk VGA (640x480)
-static constexpr int MAX_GRID_W = 80;
-static constexpr int MAX_GRID_H = 60;
-static constexpr int MAX_GRID_SIZE = MAX_GRID_W * MAX_GRID_H;
-static constexpr uint8_t PIXEL_DIFF_THRESH = 22;
-static constexpr int MIN_CHANGED_PIXELS = 15;
-static constexpr unsigned long FRAME_INTERVAL_MS = 66; // ~15 FPS
-static constexpr unsigned long MOTION_INTERVAL_MS = 250;
+static constexpr unsigned long FRAME_INTERVAL_MS = 66; // ~15 FPS target
 
 // Muatan UDP di bawah WireGuard MTU (1420B) agar nol fragmentasi IP
 static constexpr size_t UDP_HDR_SIZE = 20;
@@ -77,9 +69,7 @@ mbedtls_md_context_t hmacCtx;
 bool hmacReady = false;
 
 bool cameraReady = false;
-int activeGridW = 40;
-int activeGridH = 30;
-const char *activeResName = "QVGA";
+const char *activeResName = "VGA";
 
 bool wifiWasConnected = false;
 bool ntpStarted = false;
@@ -96,92 +86,9 @@ uint32_t frameSeq = 0;
 String uart1Buf;
 String uart0Buf;
 
-uint8_t prevGrid[MAX_GRID_SIZE];
-uint8_t currGrid[MAX_GRID_SIZE];
-bool hasPrevGrid = false;
-
 unsigned long nextFrameAfterMs = 0;
-unsigned long lastMotionMs = 0;
 unsigned long lastHeartbeatMs = 0;
 unsigned long lastCamRetryMs = 0;
-
-struct JpgDecodeCtx {
-  const uint8_t *buf;
-  size_t len;
-  uint8_t *grid;
-  int gridW;
-  int gridH;
-};
-
-static size_t jpgReadCb(void *arg, size_t index, uint8_t *buf, size_t len) {
-  auto *ctx = static_cast<JpgDecodeCtx *>(arg);
-  size_t avail = (index < ctx->len) ? (ctx->len - index) : 0;
-  size_t n = (len < avail) ? len : avail;
-  if (buf && n > 0) {
-    memcpy(buf, ctx->buf + index, n);
-  }
-  return n;
-}
-
-static bool jpgWriteCb(void *arg, uint16_t x, uint16_t y, uint16_t w, uint16_t h, uint8_t *data) {
-  if (!data) return true;
-  auto *ctx = static_cast<JpgDecodeCtx *>(arg);
-  for (uint16_t r = 0; r < h; ++r) {
-    int gy = y + r;
-    if (gy >= ctx->gridH) continue;
-    for (uint16_t c = 0; c < w; ++c) {
-      int gx = x + c;
-      if (gx >= ctx->gridW) continue;
-      size_t idx = (static_cast<size_t>(r) * w + c) * 3;
-      uint16_t sum = static_cast<uint16_t>(data[idx]) + data[idx + 1] + data[idx + 2];
-      ctx->grid[gy * ctx->gridW + gx] = static_cast<uint8_t>(sum / 3);
-    }
-  }
-  return true;
-}
-
-static bool computeMotionCentroid(const camera_fb_t *fb, int &outDx, int &outDy) {
-  int gridCount = activeGridW * activeGridH;
-  memset(currGrid, 0, gridCount);
-  JpgDecodeCtx ctx{fb->buf, fb->len, currGrid, activeGridW, activeGridH};
-  if (esp_jpg_decode(fb->len, JPG_SCALE_8X, jpgReadCb, jpgWriteCb, &ctx) != ESP_OK) {
-    return false;
-  }
-
-  if (!hasPrevGrid) {
-    memcpy(prevGrid, currGrid, gridCount);
-    hasPrevGrid = true;
-    return false;
-  }
-
-  long sumX = 0;
-  long sumY = 0;
-  int count = 0;
-  for (int y = 0; y < activeGridH; ++y) {
-    for (int x = 0; x < activeGridW; ++x) {
-      int i = y * activeGridW + x;
-      int diff = abs(static_cast<int>(currGrid[i]) - static_cast<int>(prevGrid[i]));
-      if (diff > PIXEL_DIFF_THRESH) {
-        sumX += x;
-        sumY += y;
-        ++count;
-      }
-    }
-  }
-  memcpy(prevGrid, currGrid, gridCount);
-
-  if (count < MIN_CHANGED_PIXELS) {
-    return false;
-  }
-
-  float halfW = (activeGridW - 1) * 0.5f;
-  float halfH = (activeGridH - 1) * 0.5f;
-  float cx = static_cast<float>(sumX) / count;
-  float cy = static_cast<float>(sumY) / count;
-  outDx = constrain(static_cast<int>(((cx - halfW) / halfW) * 100.0f), -100, 100);
-  outDy = constrain(static_cast<int>(((cy - halfH) / halfH) * 100.0f), -100, 100);
-  return true;
-}
 
 static void logHeapStats(const char *stage) {
   size_t freeInt = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
@@ -345,10 +252,7 @@ static bool initCamera() {
     config.frame_size = cand.fs;
     esp_err_t err = esp_camera_init(&config);
     if (err == ESP_OK) {
-      activeGridW = cand.width / 8;
-      activeGridH = cand.height / 8;
       activeResName = cand.name;
-      hasPrevGrid = false;
       Serial.printf("[CAM] Init OK: %s (%dx%d)\n", activeResName, cand.width, cand.height);
       logHeapStats("post-cam");
       return true;
@@ -453,7 +357,7 @@ void setup() {
   digitalWrite(PIN_FLASH_LED, LOW);
 
   delay(250);
-  Serial.println("\n=== ESP32-CAM Cara 2 (UDP + WireGuard) ===");
+  Serial.println("\n=== ESP32-CAM Smart Door Vision (VGA UDP + WireGuard) ===");
   frameSeq = esp_random();
   initHmac();
   cameraReady = initCamera();
@@ -545,15 +449,6 @@ void loop() {
     if (sendMs > winMaxSendMs) winMaxSendMs = sendMs;
   }
   ++winFrames;
-
-  if (now - lastMotionMs >= MOTION_INTERVAL_MS) {
-    lastMotionMs = now;
-    int dx = 0;
-    int dy = 0;
-    if (computeMotionCentroid(fb, dx, dy)) {
-      Serial1.printf("MOTION:%d,%d\n", dx, dy);
-    }
-  }
 
   esp_camera_fb_return(fb);
   unsigned long finishMs = millis();

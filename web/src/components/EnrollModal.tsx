@@ -112,12 +112,13 @@ export function EnrollModal({ camOnline, onEnrolled }: EnrollModalProps) {
                   <Input
                     autoComplete="name"
                     placeholder="Contoh: Farrel"
+                    variant="secondary"
                     onBlur={() => setTouchedName(true)}
                   />
                   {isNameInvalid ? (
                     <FieldError>Minimal 2 karakter.</FieldError>
                   ) : (
-                    <Description>Nama ini akan tampil pada kotak deteksi video.</Description>
+                    <Description>Nama ini akan tampil pada kotak deteksi video dan log akses.</Description>
                   )}
                 </TextField>
 
@@ -125,6 +126,7 @@ export function EnrollModal({ camOnline, onEnrolled }: EnrollModalProps) {
                   <legend className="text-sm font-medium text-foreground">Sumber Foto Wajah</legend>
                   <div className="grid grid-cols-2 gap-2">
                     <Button
+                      aria-pressed={source === "snapshot"}
                       isDisabled={!camOnline}
                       size="sm"
                       type="button"
@@ -135,6 +137,7 @@ export function EnrollModal({ camOnline, onEnrolled }: EnrollModalProps) {
                       Ambil Live
                     </Button>
                     <Button
+                      aria-pressed={source === "upload"}
                       size="sm"
                       type="button"
                       variant={source === "upload" ? "primary" : "secondary"}
@@ -154,43 +157,49 @@ export function EnrollModal({ camOnline, onEnrolled }: EnrollModalProps) {
                     <input
                       id="face-file"
                       accept="image/jpeg,image/png,image/webp"
-                      className="block w-full rounded-lg border border-border bg-field-background px-3 py-2 text-sm text-field-foreground file:mr-3 file:rounded-md file:border-0 file:bg-default file:px-3 file:py-1 file:text-xs file:font-medium file:text-default-foreground"
+                      className="block w-full rounded-xl border border-border bg-field px-3 py-2 text-sm text-field-foreground file:mr-3 file:rounded-lg file:border-0 file:bg-default file:px-3 file:py-1 file:text-xs file:font-medium file:text-default-foreground"
                       type="file"
                       onChange={(e) => {
                         setFile(e.target.files?.[0] ?? null);
                         if (error) setError("");
                       }}
                     />
+                    {file ? (
+                      <p className="text-xs text-muted">
+                        Terpilih: <span className="font-medium text-foreground">{file.name}</span> (
+                        {Math.max(1, Math.round(file.size / 1024))} KB)
+                      </p>
+                    ) : null}
                   </div>
                 ) : (
-                  <p className="rounded-lg border border-border bg-surface-secondary px-3 py-2 text-xs text-muted">
+                  <p className="rounded-xl bg-surface-secondary px-3 py-2.5 text-xs text-muted">
                     Mengambil 1 frame aktif langsung dari ESP32-CAM. Pastikan wajah menghadap kamera.
                   </p>
                 )}
 
                 {error ? (
-                  <Alert status="danger">
-                    <Alert.Indicator />
-                    <Alert.Content>
-                      <Alert.Title>Pendaftaran Gagal</Alert.Title>
-                      <Alert.Description>{error}</Alert.Description>
-                    </Alert.Content>
-                  </Alert>
+                  <div role="alert" aria-live="assertive">
+                    <Alert status="danger">
+                      <Alert.Indicator />
+                      <Alert.Content>
+                        <Alert.Title>Pendaftaran Gagal</Alert.Title>
+                        <Alert.Description>{error}</Alert.Description>
+                      </Alert.Content>
+                    </Alert>
+                  </div>
                 ) : null}
               </Modal.Body>
 
               <Modal.Footer>
-                <Button slot="close" type="button" variant="secondary">
+                <Button slot="close" type="button" variant="tertiary">
                   Batal
                 </Button>
                 <Button isPending={isSubmitting} type="submit" variant="primary">
-                  {isSubmitting ? (
+                  {({ isPending }) => (
                     <>
-                      <Spinner color="current" size="sm" />
-                      Menyimpan...
+                      {isPending ? <Spinner color="current" size="sm" /> : null}
+                      {isPending ? "Menyimpan..." : "Simpan Wajah"}
                     </>
-                  ) : (
-                    "Simpan Wajah"
                   )}
                 </Button>
               </Modal.Footer>

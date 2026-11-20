@@ -20,9 +20,10 @@ SERVER_DIR = Path(__file__).resolve().parents[1]
 if str(SERVER_DIR) not in sys.path:
     sys.path.insert(0, str(SERVER_DIR))
 
-from app import UDP_HDR_STRUCT, UdpFrameAssembler, create_app
+from app import FaceHoldTracker, UDP_HDR_STRUCT, UdpFrameAssembler, create_app, hash_door_pin
 from config import load_settings
 from db import Database
+from telegram_bot import TelegramBot
 from vision import DetectionResult
 
 
@@ -182,6 +183,107 @@ class ServerTests(unittest.TestCase):
                     time.sleep(0.05)
                 self.assertTrue(status.get("camOnline"))
                 self.assertEqual(status["detections"][0]["label"], "Farrel")
+
+    def test_face_hold_tracker_3s_grace_and_cooldown(self) -> None:
+        tracker = FaceHoldTracker(hold_sec=3.0, grace_sec=0.5, cooldown_sec=10.0)
+        known = [DetectionResult(label="Farrel", status="Known", score=0.75, box=(0, 0, 50, 50))]
+        intruder = [DetectionResult(label="Orang Asing", status="Intruder", score=0.2, box=(0, 0, 50, 50))]
+
+        self.assertEqual(tracker.update(known, 10.0), ("verifying", "Farrel", 0, False))
+        self.assertEqual(tracker.update(known, 10.4), ("verifying", "Farrel", 13, False))
+        self.assertEqual(tracker.update(known, 10.8), ("verifying", "Farrel", 27, False))
+        self.assertEqual(tracker.update(known, 11.2), ("verifying", "Farrel", 40, False))
+        self.assertEqual(tracker.update(known, 11.5), ("verifying", "Farrel", 50, False))
+        # Kedip 0.4s (<= 0.5s grace) tidak me-reset timer
+        self.assertEqual(tracker.update([], 11.9), ("verifying", "Farrel", 50, False))
+        self.assertEqual(tracker.update(known, 12.0), ("verifying", "Farrel", 67, False))
+        self.assertEqual(tracker.update(known, 12.4), ("verifying", "Farrel", 80, False))
+        self.assertEqual(tracker.update(known, 12.8), ("verifying", "Farrel", 93, False))
+        # Tepat >= 3.0s memicu unlock sekali
+        self.assertEqual(tracker.update(known, 13.0), ("known", "Farrel", 100, True))
+        # Dalam cooldown 10 detik tidak membuka ulang
+        self.assertEqual(tracker.update(known, 15.0), ("known", "Farrel", 100, False))
+        # Setelah cooldown 10 detik selesai, mulai siklus baru & dropout > 0.5s mereset
+        self.assertEqual(tracker.update(known, 24.0), ("verifying", "Farrel", 0, False))
+        self.assertEqual(tracker.update([], 25.0), ("idle", "", 0, False))
+        self.assertEqual(tracker.update(intruder, 25.5), ("intruder", "Orang Asing", 0, False))
+
+    def test_door_controls_pin_and_events(self) -> None:
+        with TemporaryDirectory() as tmp:
+            cfg = replace(load_settings(Path(tmp)), udp_port=0)
+            app = create_app(settings=cfg, engine=StubFaceEngine(status="Known", label="Farrel", score=0.72))
+            with TestClient(app) as client:
+                self.assertEqual(client.post("/api/auth/login", json={"pin": cfg.dashboard_pin}).status_code, 200)
+
+                self.assertEqual(client.post("/api/door/unlock").status_code, 200)
+                st = client.get("/api/status").json()
+                self.assertFalse(st["locked"])
+
+                self.assertEqual(client.post("/api/door/lock").status_code, 200)
+                self.assertTrue(client.get("/api/status").json()["locked"])
+
+                self.assertEqual(client.post("/api/door/alarm", json={"enabled": True}).status_code, 200)
+                self.assertTrue(client.get("/api/status").json()["alarm"])
+
+                self.assertEqual(client.post("/api/door/flash", json={"enabled": True}).status_code, 200)
+                self.assertTrue(client.get("/api/status").json()["flash"])
+
+                # Validasi PIN harus tepat 6 digit angka
+                self.assertEqual(client.post("/api/door/pin", json={"pin": "12ab"}).status_code, 400)
+                self.assertEqual(client.post("/api/door/pin", json={"pin": "246810"}).status_code, 200)
+                salt = app.state.db.get_kv("door_pin_salt")
+                stored_hash = app.state.db.get_kv("door_pin_hash")
+                self.assertIsNotNone(salt)
+                self.assertEqual(stored_hash, hash_door_pin("246810", salt or ""))
+
+                # Simulasi event bel & lockout dari ESP32-D via callback MQTT
+                app.state.mqtt.on_door_event({"event": "bell"})
+                app.state.mqtt.on_door_event({"event": "pin_lockout"})
+                events = client.get("/api/events").json()["events"]
+                statuses = {e["status"] for e in events}
+                self.assertIn("RemoteUnlock", statuses)
+                self.assertIn("Bell", statuses)
+                self.assertIn("PinLockout", statuses)
+
+    def test_telegram_bot_whitelist_commands_and_callbacks(self) -> None:
+        calls: list[tuple[str, str]] = []
+        actions: list[tuple[str, str, str]] = []
+
+        def fake_req(method: str, body: bytes, ctype: str, timeout: float) -> dict:
+            calls.append((method, ctype))
+            return {"ok": True, "result": {}}
+
+        def fake_action(action: str, arg: str, chat_id: str) -> tuple[str, bytes | None]:
+            actions.append((action, arg, chat_id))
+            return (f"done:{action}:{arg}", None)
+
+        bot = TelegramBot(
+            token="12345:TEST_TOKEN",
+            chat_ids=("111222",),
+            enabled=True,
+            on_action=fake_action,
+            request_fn=fake_req,
+        )
+        # Chat tidak ada di whitelist harus ditolak
+        self.assertFalse(bot.handle_update({"message": {"chat": {"id": 999}, "text": "/unlock"}}))
+        self.assertEqual(actions, [])
+
+        # Perintah teks & inline button dari chat whitelist harus diproses
+        self.assertTrue(bot.handle_update({"message": {"chat": {"id": 111222}, "text": "/setpin 135790"}}))
+        self.assertTrue(
+            bot.handle_update(
+                {
+                    "callback_query": {
+                        "id": "cb1",
+                        "data": "door:alarm_on",
+                        "message": {"chat": {"id": 111222}},
+                    }
+                }
+            )
+        )
+        self.assertEqual(actions, [("setpin", "135790", "111222"), ("alarm", "on", "111222")])
+        self.assertTrue(any(m == "answerCallbackQuery" for m, _ in calls))
+        bot.stop()
 
 
 

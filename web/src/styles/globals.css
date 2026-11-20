@@ -15,43 +15,51 @@
   }
 }
 
+/*
+ * HeroUI Theme Customization
+ * @see https://heroui.com/docs/react/getting-started/theming
+ */
 :root,
 .light,
 .default,
 [data-theme="light"],
 [data-theme="default"] {
   /* Theme Colors (Light Mode) */
-  --accent: oklch(96.94% 0.0007 325.58);
-  --accent-foreground: oklch(15% 0.0001 325.58);
-  --background: oklch(97.02% 0.0006 325.58);
-  --border: oklch(90.00% 0.0006 325.58);
-  --danger: oklch(65.32% 0.2331 34.35);
+  --accent: oklch(100.00% 0.0000 0.00);
+  --accent-foreground: oklch(15% 0.0000 0.00);
+  --background: oklch(97.02% 0.0015 0.00);
+  --border: oklch(90.00% 0.0015 0.00);
+  --danger: oklch(62.80% 0.2370 25.33);
   --danger-foreground: oklch(99.11% 0 0);
-  --default: oklch(94.00% 0.0006 325.58);
-  --default-foreground: oklch(21.03% 0.0059 325.58);
-  --field-background: oklch(100.00% 0.0003 325.58);
+  --default: oklch(94.00% 0.0015 0.00);
+  --default-foreground: oklch(21.03% 0.0059 0.00);
+  --field-background: oklch(100.00% 0.0008 0.00);
   --field-border: transparent;
-  --field-foreground: oklch(21.03% 0.0006 325.58);
-  --field-placeholder: oklch(55.17% 0.0012 325.58);
-  --focus: oklch(96.94% 0.0007 325.58);
-  --foreground: oklch(21.03% 0.0006 325.58);
-  --muted: oklch(55.17% 0.0012 325.58);
-  --overlay: oklch(100.00% 0.0002 325.58);
-  --overlay-foreground: oklch(21.03% 0.0006 325.58);
-  --scrollbar: oklch(87.10% 0.0006 325.58);
-  --segment: oklch(100.00% 0.0006 325.58);
-  --segment-foreground: oklch(21.03% 0.0006 325.58);
-  --separator: oklch(92.00% 0.0006 325.58);
-  --success: oklch(73.29% 0.1937 159.42);
-  --success-foreground: oklch(21.03% 0.0059 159.42);
-  --surface: oklch(100.00% 0.0003 325.58);
-  --surface-foreground: oklch(21.03% 0.0006 325.58);
-  --surface-secondary: oklch(95.24% 0.0005 325.58);
-  --surface-secondary-foreground: oklch(21.03% 0.0006 325.58);
-  --surface-tertiary: oklch(93.73% 0.0005 325.58);
-  --surface-tertiary-foreground: oklch(21.03% 0.0006 325.58);
-  --warning: oklch(78.19% 0.1587 80.94);
-  --warning-foreground: oklch(21.03% 0.0059 80.94);
+  --field-foreground: oklch(21.03% 0.0015 0.00);
+  --field-placeholder: oklch(55.17% 0.0030 0.00);
+  --focus: oklch(100.00% 0.0000 0.00);
+  --foreground: oklch(21.03% 0.0015 0.00);
+  --muted: oklch(55.17% 0.0030 0.00);
+  --overlay: oklch(100.00% 0.0004 0.00);
+  --overlay-foreground: oklch(21.03% 0.0015 0.00);
+  --scrollbar: oklch(87.10% 0.0015 0.00);
+  --segment: oklch(100.00% 0.0015 0.00);
+  --segment-foreground: oklch(21.03% 0.0015 0.00);
+  --separator: oklch(92.00% 0.0015 0.00);
+  --success: oklch(73.29% 0.1941 120.35);
+  --success-foreground: oklch(21.03% 0.0059 120.35);
+  --surface: oklch(100.00% 0.0008 0.00);
+  --surface-foreground: oklch(21.03% 0.0015 0.00);
+  --surface-secondary: oklch(95.24% 0.0012 0.00);
+  --surface-secondary-foreground: oklch(21.03% 0.0015 0.00);
+  --surface-tertiary: oklch(93.73% 0.0012 0.00);
+  --surface-tertiary-foreground: oklch(21.03% 0.0015 0.00);
+  --warning: oklch(78.19% 0.1590 41.87);
+  --warning-foreground: oklch(21.03% 0.0059 41.87);
+
+  /* Keep soft-accent text readable on light surfaces with white --accent */
+  --accent-soft: var(--surface-secondary);
+  --accent-soft-foreground: var(--foreground);
 
   /* Border Radius */
   --radius: 0.5rem;
@@ -65,37 +73,45 @@
 [data-theme="dark"] {
   color-scheme: dark;
   /* Theme Colors (Dark Mode) */
-  --accent: oklch(96.94% 0.0007 325.58);
-  --accent-foreground: oklch(15% 0.0001 325.58);
-  --background: oklch(12.00% 0.0006 325.58);
-  --border: oklch(28.00% 0.0006 325.58);
-  --danger: oklch(59.40% 0.1969 33.24);
+  --accent: oklch(100.00% 0.0000 0.00);
+  --accent-foreground: oklch(15% 0.0000 0.00);
+  --background: oklch(12.00% 0.0015 0.00);
+  --border: oklch(28.00% 0.0015 0.00);
+  --danger: oklch(59.40% 0.2150 25.00);
   --danger-foreground: oklch(99.11% 0 0);
-  --default: oklch(27.40% 0.0006 325.58);
+  --default: oklch(27.40% 0.0015 0.00);
   --default-foreground: oklch(99.11% 0 0);
-  --field-background: oklch(21.03% 0.0012 325.58);
+  --field-background: oklch(21.03% 0.0030 0.00);
   --field-border: transparent;
-  --field-foreground: oklch(99.11% 0.0006 325.58);
-  --field-placeholder: oklch(70.50% 0.0012 325.58);
-  --focus: oklch(96.94% 0.0007 325.58);
-  --foreground: oklch(99.11% 0.0006 325.58);
-  --muted: oklch(70.50% 0.0012 325.58);
-  --overlay: oklch(21.03% 0.0012 325.58);
-  --overlay-foreground: oklch(99.11% 0.0006 325.58);
-  --scrollbar: oklch(70.50% 0.0006 325.58);
-  --segment: oklch(39.64% 0.0006 325.58);
-  --segment-foreground: oklch(99.11% 0.0006 325.58);
-  --separator: oklch(25.00% 0.0006 325.58);
-  --success: oklch(73.29% 0.1937 159.42);
-  --success-foreground: oklch(21.03% 0.0059 159.42);
-  --surface: oklch(21.03% 0.0012 325.58);
-  --surface-foreground: oklch(99.11% 0.0006 325.58);
-  --surface-secondary: oklch(25.70% 0.0009 325.58);
-  --surface-secondary-foreground: oklch(99.11% 0.0006 325.58);
-  --surface-tertiary: oklch(27.21% 0.0009 325.58);
-  --surface-tertiary-foreground: oklch(99.11% 0.0006 325.58);
-  --warning: oklch(82.03% 0.1390 84.95);
-  --warning-foreground: oklch(21.03% 0.0059 84.95);
+  --field-foreground: oklch(99.11% 0.0015 0.00);
+  --field-placeholder: oklch(70.50% 0.0030 0.00);
+  --focus: oklch(100.00% 0.0000 0.00);
+  --foreground: oklch(99.11% 0.0015 0.00);
+  --muted: oklch(70.50% 0.0030 0.00);
+  --overlay: oklch(21.03% 0.0030 0.00);
+  --overlay-foreground: oklch(99.11% 0.0015 0.00);
+  --scrollbar: oklch(70.50% 0.0015 0.00);
+  --segment: oklch(39.64% 0.0015 0.00);
+  --segment-foreground: oklch(99.11% 0.0015 0.00);
+  --separator: oklch(25.00% 0.0015 0.00);
+  --success: oklch(73.29% 0.1941 120.35);
+  --success-foreground: oklch(21.03% 0.0059 120.35);
+  --surface: oklch(21.03% 0.0030 0.00);
+  --surface-foreground: oklch(99.11% 0.0015 0.00);
+  --surface-secondary: oklch(25.70% 0.0023 0.00);
+  --surface-secondary-foreground: oklch(99.11% 0.0015 0.00);
+  --surface-tertiary: oklch(27.21% 0.0023 0.00);
+  --surface-tertiary-foreground: oklch(99.11% 0.0015 0.00);
+  --warning: oklch(82.03% 0.1392 45.88);
+  --warning-foreground: oklch(21.03% 0.0059 45.88);
+}
+
+/* Keep white primary buttons and focus rings distinguishable on light surfaces */
+@layer components {
+  :root:not(.dark):not([data-theme="dark"]) .button--primary {
+    border: 1px solid var(--border);
+    box-shadow: var(--field-shadow);
+  }
 }
 
 .visually-hidden:where(:not(:focus-within, :active)) {

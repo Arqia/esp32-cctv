@@ -62,7 +62,24 @@ class Database:
                     created_at TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_events_created_at ON events(created_at DESC);
+                CREATE TABLE IF NOT EXISTS kv_store (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
                 """
+            )
+
+    def get_kv(self, key: str) -> str | None:
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT value FROM kv_store WHERE key = ?", (key,)).fetchone()
+        return str(row["value"]) if row else None
+
+    def set_kv(self, key: str, value: str) -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "INSERT INTO kv_store (key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (key, value),
             )
 
     def add_face(self, name: str, embedding: np.ndarray, photo_jpeg: bytes) -> dict:
@@ -129,12 +146,14 @@ class Database:
         label: str,
         status: str,
         score: float,
-        frame_jpeg: bytes,
+        frame_jpeg: bytes | None,
         max_snapshots: int = 500,
     ) -> dict:
-        ts_slug = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-        filename = f"{ts_slug}_{uuid.uuid4().hex[:6]}.jpg"
-        (self.snapshots_dir / filename).write_bytes(frame_jpeg)
+        filename = ""
+        if frame_jpeg:
+            ts_slug = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+            filename = f"{ts_slug}_{uuid.uuid4().hex[:6]}.jpg"
+            (self.snapshots_dir / filename).write_bytes(frame_jpeg)
         created_at = _utc_now()
 
         with self._lock, self._connect() as conn:
@@ -151,22 +170,33 @@ class Database:
                 if old_rows:
                     conn.executemany("DELETE FROM events WHERE id = ?", [(r["id"],) for r in old_rows])
                     for r in old_rows:
-                        snap = self.snapshots_dir / str(r["snapshot_path"])
-                        snap.unlink(missing_ok=True)
+                        snap_name = str(r["snapshot_path"])
+                        if snap_name:
+                            snap = self.snapshots_dir / snap_name
+                            snap.unlink(missing_ok=True)
 
         return {
             "id": event_id,
             "label": label,
             "status": status,
             "score": round(float(score), 3),
-            "snapshotUrl": f"/api/snapshots/{filename}",
+            "snapshotUrl": f"/api/snapshots/{filename}" if filename else "",
             "createdAt": created_at,
         }
 
     def list_events(self, limit: int = 50, status: str | None = None) -> list[dict]:
         safe_limit = max(1, min(limit, 200))
+        valid_statuses = {
+            "Known",
+            "Intruder",
+            "Bell",
+            "PinOk",
+            "PinLockout",
+            "RemoteUnlock",
+            "DeviceStatus",
+        }
         with self._lock, self._connect() as conn:
-            if status in ("Known", "Intruder"):
+            if status in valid_statuses:
                 rows = conn.execute(
                     "SELECT id, label, status, score, snapshot_path, created_at "
                     "FROM events WHERE status = ? ORDER BY id DESC LIMIT ?",
@@ -184,7 +214,7 @@ class Database:
                 "label": row["label"],
                 "status": row["status"],
                 "score": round(float(row["score"]), 3),
-                "snapshotUrl": f"/api/snapshots/{row['snapshot_path']}",
+                "snapshotUrl": f"/api/snapshots/{row['snapshot_path']}" if row["snapshot_path"] else "",
                 "createdAt": row["created_at"],
             }
             for row in rows
