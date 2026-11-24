@@ -5,7 +5,11 @@
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
 #include <WiFiMulti.h>
+#include <cstdio>
 #include <mbedtls/sha256.h>
+
+#include "keypad4x4.h"
+#include "oled_ui.h"
 
 #if __has_include("secrets.h")
 #include "secrets.h"
@@ -17,12 +21,18 @@
 #define SECRET_DOOR_PIN "654321"
 #endif
 
-// Pinout ESP32-D Smart Door (sesuai PLAN.md — bebas strapping & input-only)
+// Pinout ESP32-D Plan B (OLED I2C + Keypad 4x4 — aman dari pin strapping & SPI flash)
 static constexpr uint8_t PIN_UART_RX = 16;    // Terhubung ke ESP32-CAM TX (GPIO 14)
 static constexpr uint8_t PIN_UART_TX = 17;    // Terhubung ke ESP32-CAM RX (GPIO 15)
 static constexpr uint8_t PIN_LED_RED = 26;    // Indikator TERKUNCI
 static constexpr uint8_t PIN_LED_GREEN = 27;  // Indikator TERBUKA (simulasi solenoid)
 static constexpr uint8_t PIN_BUZZER = 32;     // Buzzer Aktif (ON/OFF berpola)
+static constexpr uint8_t PIN_OLED_SDA = 21;   // Pin SDA OLED (pin 4 di modul)
+static constexpr uint8_t PIN_OLED_SCL = 22;   // Pin SCK/SCL OLED (pin 3 di modul)
+
+// Urutan kabel ribbon Keypad Membrane 4x4 (sesuaikan di sini jika modul terbalik)
+static constexpr uint8_t KEYPAD_ROW_PINS[4] = {13, 14, 25, 33};  // R1..R4
+static constexpr uint8_t KEYPAD_COL_PINS[4] = {4, 18, 19, 23};   // C1..C4
 
 static constexpr unsigned long DEFAULT_UNLOCK_MS = 5000;
 static constexpr unsigned long LOCKOUT_DURATION_MS = 30000;
@@ -31,6 +41,10 @@ static constexpr unsigned long BELL_TIMEOUT_MS = 15000;
 static constexpr unsigned long DENY_DISPLAY_MS = 5000;
 static constexpr unsigned long INTRUDER_HOLD_MS = 3000;
 static constexpr unsigned long STATUS_INTERVAL_MS = 2000;
+static constexpr unsigned long PIN_IDLE_TIMEOUT_MS = 12000;
+static constexpr unsigned long PIN_DIGIT_MASK_MS = 500;
+static constexpr unsigned long PIN_FEEDBACK_MS = 1800;
+static constexpr unsigned long INFO_SCREEN_MS = 5000;
 static constexpr uint8_t MAX_PIN_FAILS = 3;
 
 enum class DoorExpr {
@@ -58,6 +72,8 @@ WiFiMulti wifiMulti;
 WiFiClientSecure tlsClient;
 PubSubClient mqtt(tlsClient);
 Preferences prefs;
+Keypad4x4 keypad(KEYPAD_ROW_PINS, KEYPAD_COL_PINS);
+OledUi oledUi;
 
 String topicDoorCmd = String(SECRET_MQTT_PREFIX) + "/door/cmd";
 String topicDoorEvent = String(SECRET_MQTT_PREFIX) + "/door/event";
@@ -79,6 +95,16 @@ uint8_t pinFailCount = 0;
 DoorExpr currentExpr = DoorExpr::IDLE;
 String activeFaceLabel;
 int activeFaceProgress = 0;
+
+// State buffer keypad PIN & layar OLED sementara
+String pinBuf;
+bool pinModeActive = false;
+unsigned long pinLastActivityMs = 0;
+char pinLastDigitChar = '\0';
+unsigned long pinMaskAtMs = 0;
+String pinFeedbackMsg;
+unsigned long pinFeedbackUntilMs = 0;
+unsigned long infoScreenUntilMs = 0;
 
 unsigned long unlockUntilMs = 0;
 unsigned long lockoutUntilMs = 0;
@@ -110,6 +136,62 @@ static const char *exprToString(DoorExpr e) {
     case DoorExpr::OFFLINE: return "OFFLINE";
     default: return "IDLE";
   }
+}
+
+static OledExpr mapOledExpr(DoorExpr e) {
+  switch (e) {
+    case DoorExpr::VERIFYING: return OledExpr::VERIFYING;
+    case DoorExpr::UNLOCKED: return OledExpr::UNLOCKED;
+    case DoorExpr::INTRUDER: return OledExpr::INTRUDER;
+    case DoorExpr::BELL_RINGING: return OledExpr::BELL_RINGING;
+    case DoorExpr::ACCESS_DENIED: return OledExpr::ACCESS_DENIED;
+    case DoorExpr::LOCKOUT: return OledExpr::LOCKOUT;
+    case DoorExpr::OFFLINE: return OledExpr::OFFLINE;
+    default: return OledExpr::IDLE;
+  }
+}
+
+static OledUiState buildOledState(unsigned long now) {
+  OledUiState st;
+  st.nowMs = now;
+  st.locked = doorLocked;
+  st.alarm = alarmActive;
+  st.wifiOk = wasWifiConnected;
+  st.mqttOk = mqtt.connected();
+  st.camOnline = (lastCamHeartbeatMs > 0) && ((now - lastCamHeartbeatMs) < 5000);
+  st.offlinePinReady = offlinePinReady;
+  st.unlockRemainingSec = (!doorLocked && static_cast<long>(unlockUntilMs - now) > 0)
+                              ? static_cast<int>((unlockUntilMs - now + 999) / 1000)
+                              : 0;
+  st.lockoutSec = (static_cast<long>(lockoutUntilMs - now) > 0)
+                      ? static_cast<int>((lockoutUntilMs - now + 999) / 1000)
+                      : 0;
+  st.faceProgressPct = activeFaceProgress;
+  snprintf(st.faceLabel, sizeof(st.faceLabel), "%s", activeFaceLabel.c_str());
+
+  if (wasWifiConnected) {
+    snprintf(st.ipStr, sizeof(st.ipStr), "%s", WiFi.localIP().toString().c_str());
+  } else {
+    snprintf(st.ipStr, sizeof(st.ipStr), "Offline");
+  }
+
+  if (infoScreenUntilMs > 0 && static_cast<long>(infoScreenUntilMs - now) > 0) {
+    st.screen = OledScreen::SYSTEM_INFO;
+  } else if (pinModeActive) {
+    st.screen = OledScreen::PIN_ENTRY;
+  } else {
+    st.screen = OledScreen::FACE;
+  }
+
+  st.expr = mapOledExpr(currentExpr);
+  st.pinLen = static_cast<uint8_t>(min<size_t>(pinBuf.length(), 6));
+  st.pinLastChar =
+      (pinLastDigitChar != '\0' && static_cast<long>(pinMaskAtMs - now) > 0) ? pinLastDigitChar : '\0';
+  st.pinAttemptsLeft = (pinFailCount < MAX_PIN_FAILS) ? (MAX_PIN_FAILS - pinFailCount) : 0;
+  if (pinFeedbackUntilMs > 0 && static_cast<long>(pinFeedbackUntilMs - now) > 0) {
+    snprintf(st.pinFeedback, sizeof(st.pinFeedback), "%s", pinFeedbackMsg.c_str());
+  }
+  return st;
 }
 
 static String sha256Hex(const String &input) {
@@ -160,6 +242,14 @@ static void loadPinFromNvs() {
     prefs.putString("hash", pinHash);
   }
   offlinePinReady = true;
+}
+
+static void clearPinInputState() {
+  pinBuf = "";
+  pinModeActive = false;
+  pinLastDigitChar = '\0';
+  pinFeedbackUntilMs = 0;
+  pinFeedbackMsg = "";
 }
 
 static void applyLockLeds() {
@@ -277,6 +367,8 @@ static void unlockDoor(const char *source, unsigned long durationMs = DEFAULT_UN
   doorLocked = false;
   pinFailCount = 0;
   lockoutUntilMs = 0;
+  clearPinInputState();
+  infoScreenUntilMs = 0;
   if (alarmActive) setAlarm(false);
   unlockUntilMs = millis() + durationMs;
   currentExpr = DoorExpr::UNLOCKED;
@@ -286,6 +378,7 @@ static void unlockDoor(const char *source, unsigned long durationMs = DEFAULT_UN
   Serial.printf("[DOOR] TERBUKA (%lus) | sumber=%s\n", durationMs / 1000UL, source);
   publishDoorEvent("unlocked", source);
   publishStatus(true);
+  oledUi.render(buildOledState(millis()), true);
 }
 
 static void lockDoor(bool silent = false) {
@@ -301,36 +394,50 @@ static void lockDoor(bool silent = false) {
     publishDoorEvent("locked");
   }
   publishStatus(true);
+  oledUi.render(buildOledState(millis()), true);
 }
 
 static void triggerBell() {
-  if (static_cast<long>(lockoutUntilMs - millis()) > 0) return;
+  unsigned long now = millis();
+  clearPinInputState();
+  infoScreenUntilMs = 0;
+
+  if (static_cast<long>(lockoutUntilMs - now) > 0) {
+    // Saat LOCKOUT tombol A (BEL) tetap mengirim notifikasi agar tamu bisa memanggil pemilik
+    Serial.println("[DOOR] BEL DITEKAN (saat lockout)");
+    publishDoorEvent("bell");
+    publishStatus(true);
+    oledUi.render(buildOledState(now), true);
+    return;
+  }
+
   currentExpr = DoorExpr::BELL_RINGING;
-  exprUntilMs = millis() + BELL_TIMEOUT_MS;
+  exprUntilMs = now + BELL_TIMEOUT_MS;
   playPattern(PATTERN_BELL, sizeof(PATTERN_BELL) / sizeof(PATTERN_BELL[0]));
   Serial.println("[DOOR] BEL DITEKAN");
   publishDoorEvent("bell");
   publishStatus(true);
+  oledUi.render(buildOledState(now), true);
 }
 
-static void submitPin(const String &candidate) {
+static bool submitPin(const String &candidate) {
   unsigned long now = millis();
   if (static_cast<long>(lockoutUntilMs - now) > 0) {
     playPattern(PATTERN_DENY, 1);
     Serial.println("[PIN] Sedang lockout 30 detik!");
-    return;
+    return false;
   }
   if (!offlinePinReady || candidate.length() != 6) {
     playPattern(PATTERN_DENY, 1);
     Serial.println("[PIN] Format PIN harus 6 digit");
-    return;
+    return false;
   }
 
   String computed = sha256Hex(pinSalt + ":" + candidate);
   if (constantTimeEquals(computed, pinHash)) {
     publishDoorEvent("pin_ok", "pin");
     unlockDoor("pin", DEFAULT_UNLOCK_MS);
-    return;
+    return true;
   }
 
   ++pinFailCount;
@@ -341,12 +448,147 @@ static void submitPin(const String &candidate) {
     lockoutUntilMs = now + LOCKOUT_DURATION_MS;
     currentExpr = DoorExpr::LOCKOUT;
     exprUntilMs = lockoutUntilMs;
+    clearPinInputState();
     setAlarm(true, LOCKOUT_DURATION_MS);
     publishDoorEvent("pin_lockout", "pin", 0);
     publishStatus(true);
+    oledUi.render(buildOledState(now), true);
   } else {
     playPattern(PATTERN_DENY, 1);
     publishDoorEvent("pin_fail", "pin", left);
+  }
+  return false;
+}
+
+static void handleKeyPress(char key, unsigned long now) {
+  if (key < '0' || key > '9') {
+    Serial.printf("[KEY] Tombol '%c'\n", key);
+  }
+
+  if (key == 'A') {
+    triggerBell();
+    return;
+  }
+
+  if (key == 'B') {
+    playPattern(PATTERN_KEY, 1);
+    if (infoScreenUntilMs > 0 && static_cast<long>(infoScreenUntilMs - now) > 0) {
+      infoScreenUntilMs = 0;
+    } else {
+      infoScreenUntilMs = now + INFO_SCREEN_MS;
+    }
+    oledUi.render(buildOledState(now), true);
+    return;
+  }
+
+  if (key == 'D') {
+    infoScreenUntilMs = 0;
+    if (pinModeActive) {
+      clearPinInputState();
+      playPattern(PATTERN_KEY, 1);
+      oledUi.render(buildOledState(now), true);
+    } else if (!doorLocked) {
+      playPattern(PATTERN_KEY, 1);
+      lockDoor();
+    }
+    return;
+  }
+
+  // Selama LOCKOUT 30 detik, seluruh tombol PIN diblokir kecuali BEL ('A') dan INFO ('B')
+  if (static_cast<long>(lockoutUntilMs - now) > 0) {
+    clearPinInputState();
+    playPattern(PATTERN_DENY, 1);
+    Serial.println("[PIN] Terkunci lockout (tunggu countdown selesai)");
+    oledUi.render(buildOledState(now), true);
+    return;
+  }
+
+  if (key >= '0' && key <= '9') {
+    infoScreenUntilMs = 0;
+    pinModeActive = true;
+    pinLastActivityMs = now;
+    pinFeedbackUntilMs = 0;
+    pinFeedbackMsg = "";
+
+    if (pinBuf.length() < 6) {
+      pinBuf += key;
+      pinLastDigitChar = key;
+      pinMaskAtMs = now + PIN_DIGIT_MASK_MS;
+      playPattern(PATTERN_KEY, 1);
+      Serial.printf("[KEY] digit masuk (len=%u/6)\n", static_cast<unsigned>(pinBuf.length()));
+    }
+
+    if (pinBuf.length() >= 6) {
+      String candidate = pinBuf;
+      pinBuf = "";
+      pinLastDigitChar = '\0';
+      if (!submitPin(candidate) && static_cast<long>(lockoutUntilMs - now) <= 0) {
+        pinModeActive = true;
+        pinFeedbackMsg = "PIN SALAH!";
+        pinFeedbackUntilMs = now + PIN_FEEDBACK_MS;
+        pinLastActivityMs = now;
+      }
+    }
+    oledUi.render(buildOledState(now), true);
+    return;
+  }
+
+  if (key == '#') {
+    infoScreenUntilMs = 0;
+    if (!pinModeActive) {
+      pinModeActive = true;
+      pinBuf = "";
+      pinLastDigitChar = '\0';
+      pinFeedbackMsg = "";
+      pinFeedbackUntilMs = 0;
+      pinLastActivityMs = now;
+      playPattern(PATTERN_KEY, 1);
+      oledUi.render(buildOledState(now), true);
+      return;
+    }
+
+    if (pinBuf.length() < 6) {
+      playPattern(PATTERN_DENY, 1);
+      pinFeedbackMsg = "Butuh 6 digit!";
+      pinFeedbackUntilMs = now + PIN_FEEDBACK_MS;
+      pinLastActivityMs = now;
+      oledUi.render(buildOledState(now), true);
+      return;
+    }
+
+    String candidate = pinBuf;
+    pinBuf = "";
+    pinLastDigitChar = '\0';
+    if (!submitPin(candidate) && static_cast<long>(lockoutUntilMs - now) <= 0) {
+      pinModeActive = true;
+      pinFeedbackMsg = "PIN SALAH!";
+      pinFeedbackUntilMs = now + PIN_FEEDBACK_MS;
+      pinLastActivityMs = now;
+    }
+    oledUi.render(buildOledState(now), true);
+    return;
+  }
+
+  if (key == '*' && pinModeActive) {
+    infoScreenUntilMs = 0;
+    if (!pinBuf.isEmpty()) {
+      pinBuf.remove(pinBuf.length() - 1);
+    }
+    pinLastDigitChar = '\0';
+    pinLastActivityMs = now;
+    playPattern(PATTERN_KEY, 1);
+    oledUi.render(buildOledState(now), true);
+    return;
+  }
+
+  if (key == 'C' && pinModeActive) {
+    infoScreenUntilMs = 0;
+    pinBuf = "";
+    pinLastDigitChar = '\0';
+    pinFeedbackUntilMs = 0;
+    pinLastActivityMs = now;
+    playPattern(PATTERN_KEY, 1);
+    oledUi.render(buildOledState(now), true);
   }
 }
 
@@ -400,11 +642,13 @@ static void onMqttMessage(char *topic, byte *payload, unsigned int length) {
       playPattern(PATTERN_DENY, 1);
       Serial.println("[DOOR] Akses ditolak pemilik");
       publishStatus(true);
+      oledUi.render(buildOledState(millis()), true);
     } else if (action == "alarm") {
       bool on = doc["enabled"] | false;
       setAlarm(on, ALARM_MAX_DURATION_MS);
       Serial.printf("[ALARM] %s\n", on ? "NYALA" : "MATI");
       publishStatus(true);
+      oledUi.render(buildOledState(millis()), true);
     } else if (action == "flash") {
       setFlash(doc["enabled"] | false);
       publishStatus(true);
@@ -477,6 +721,8 @@ static void handleUsbCommand(String cmd) {
   } else if (cmd.startsWith("p")) {
     playPattern(PATTERN_KEY, 1);
     submitPin(cmd.substring(1));
+  } else if (cmd.startsWith("k") && cmd.length() >= 2) {
+    handleKeyPress(cmd[1], millis());
   } else if (cmd == "a1") {
     setAlarm(true, ALARM_MAX_DURATION_MS);
     publishStatus(true);
@@ -490,11 +736,12 @@ static void handleUsbCommand(String cmd) {
     setFlash(false);
     publishStatus(true);
   } else if (cmd == "s") {
-    Serial.printf("[STATE] locked=%d expr=%s alarm=%d wifi=%d mqtt=%d nvsPin=%d\n",
+    Serial.printf("[STATE] locked=%d expr=%s alarm=%d wifi=%d mqtt=%d nvsPin=%d oled=%s(0x%02X)\n",
                   doorLocked ? 1 : 0, exprToString(currentExpr), alarmActive ? 1 : 0,
-                  wasWifiConnected ? 1 : 0, mqtt.connected() ? 1 : 0, offlinePinReady ? 1 : 0);
+                  wasWifiConnected ? 1 : 0, mqtt.connected() ? 1 : 0, offlinePinReady ? 1 : 0,
+                  oledUi.isReady() ? oledUi.driverName() : "OFF", oledUi.detectedAddress());
   } else {
-    Serial.println("Perintah uji: u (unlock) | l (lock) | b (bel) | p<6digit> (PIN) | a1/a0 | f1/f0 | s");
+    Serial.println("Perintah uji: u | l | b | p<6digit> | k<tombol> | a1/a0 | f1/f0 | s");
   }
 }
 
@@ -508,6 +755,9 @@ void setup() {
   digitalWrite(PIN_BUZZER, LOW);
   applyLockLeds();
   loadPinFromNvs();
+
+  keypad.begin();
+  oledUi.begin(PIN_OLED_SDA, PIN_OLED_SCL);
 
   delay(250);
   WiFi.mode(WIFI_STA);
@@ -523,19 +773,39 @@ void setup() {
   mqtt.setBufferSize(512);
   mqtt.setCallback(onMqttMessage);
 
-  Serial.println("\n=== ESP32-D Smart Door Controller (Tahap 1: 2 LED + Buzzer + NVS PIN) ===");
-  Serial.println("Perintah uji serial: u | l | b | p<6digit> | a1/a0 | f1/f0 | s");
+  Serial.println("\n=== ESP32-D Smart Door Controller (Plan B: OLED I2C + Keypad 4x4) ===");
+  Serial.println("Perintah uji serial: u | l | b | p<6digit> | k<tombol> | a1/a0 | f1/f0 | s");
+  oledUi.render(buildOledState(millis()), true);
 }
 
 void loop() {
   unsigned long now = millis();
   updateBuzzer(now);
 
+  if (char key = keypad.poll(now)) {
+    handleKeyPress(key, now);
+  }
+
   if (Serial.available()) {
     handleUsbCommand(Serial.readStringUntil('\n'));
   }
   if (Serial2.available()) {
     handleCameraLine(Serial2.readStringUntil('\n'));
+  }
+
+  // Masking digit terakhir PIN setelah 0,5 detik & timeout input PIN 12 detik
+  if (pinLastDigitChar != '\0' && static_cast<long>(now - pinMaskAtMs) >= 0) {
+    pinLastDigitChar = '\0';
+  }
+  if (pinModeActive && static_cast<long>(now - pinLastActivityMs) >= static_cast<long>(PIN_IDLE_TIMEOUT_MS)) {
+    clearPinInputState();
+  }
+  if (pinFeedbackUntilMs > 0 && static_cast<long>(now - pinFeedbackUntilMs) >= 0) {
+    pinFeedbackUntilMs = 0;
+    pinFeedbackMsg = "";
+  }
+  if (infoScreenUntilMs > 0 && static_cast<long>(now - infoScreenUntilMs) >= 0) {
+    infoScreenUntilMs = 0;
   }
 
   // Auto-relock setelah 5 detik terbuka
@@ -577,4 +847,6 @@ void loop() {
       Serial.printf("[WIFI] Menunggu koneksi Wi-Fi (status=%d)...\n", WiFi.status());
     }
   }
+
+  oledUi.render(buildOledState(now));
 }
