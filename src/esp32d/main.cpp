@@ -4,7 +4,6 @@
 #include <PubSubClient.h>
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
-#include <WiFiMulti.h>
 #include <cstdio>
 #include <mbedtls/sha256.h>
 
@@ -68,7 +67,6 @@ static constexpr BeepStep PATTERN_BELL[] = {{120, 80}, {220, 0}};
 static constexpr BeepStep PATTERN_UNLOCK[] = {{70, 60}, {70, 0}};
 static constexpr BeepStep PATTERN_DENY[] = {{350, 0}};
 
-WiFiMulti wifiMulti;
 WiFiClientSecure tlsClient;
 PubSubClient mqtt(tlsClient);
 Preferences prefs;
@@ -114,7 +112,11 @@ unsigned long lastCamHeartbeatMs = 0;
 unsigned long lastStatusPublishMs = 0;
 unsigned long lastMqttAttemptMs = 0;
 unsigned long lastWifiLogMs = 0;
+unsigned long lastWifiAttemptDoneMs = 0;
+unsigned long wifiConnectDeadlineMs = 0;
 bool wasWifiConnected = false;
+bool wifiScanning = false;
+bool wifiConnecting = false;
 
 // State engine buzzer non-blocking
 const BeepStep *beepSeq = nullptr;
@@ -745,6 +747,97 @@ static void handleUsbCommand(String cmd) {
   }
 }
 
+static bool isValidWifiCred(size_t i) {
+  if (i >= WIFI_COUNT) return false;
+  const char *s = WIFI_LIST[i].ssid;
+  if (!s || s[0] == '\0') return false;
+  return strcmp(s, "WIFI_KOS_ANDA") != 0 && strcmp(s, "HOTSPOT_HP_KAMPUS") != 0;
+}
+
+static void maintainWifiNonBlocking(unsigned long now) {
+  if (WiFi.status() == WL_CONNECTED) {
+    if (!wasWifiConnected) {
+      wasWifiConnected = true;
+      wifiScanning = false;
+      wifiConnecting = false;
+      if (currentExpr == DoorExpr::OFFLINE) currentExpr = DoorExpr::IDLE;
+      Serial.printf("[WIFI] Terhubung! IP=%s\n", WiFi.localIP().toString().c_str());
+    }
+    maintainMqtt();
+    publishStatus(false);
+    return;
+  }
+
+  if (wasWifiConnected) {
+    wasWifiConnected = false;
+    wifiConnecting = false;
+    lastWifiAttemptDoneMs = 0;
+    if (doorLocked && currentExpr == DoorExpr::IDLE) currentExpr = DoorExpr::OFFLINE;
+  }
+
+  if (doorLocked && currentExpr == DoorExpr::IDLE && exprUntilMs == 0 && now >= 12000UL) {
+    currentExpr = DoorExpr::OFFLINE;
+  }
+
+  if (now - lastWifiLogMs >= 10000UL) {
+    lastWifiLogMs = now;
+    Serial.printf("[WIFI] Mode offline — cek Wi-Fi di background (status=%d)\n", WiFi.status());
+  }
+
+  if (wifiConnecting) {
+    if (static_cast<long>(now - wifiConnectDeadlineMs) < 0L) return;
+    wifiConnecting = false;
+    lastWifiAttemptDoneMs = now;
+    WiFi.disconnect(false);
+    return;
+  }
+
+  if (wifiScanning) {
+    int n = WiFi.scanComplete();
+    if (n == WIFI_SCAN_RUNNING) return;
+    wifiScanning = false;
+    int bestCred = -1;
+    int32_t bestRssi = -999;
+    if (n > 0) {
+      for (int i = 0; i < n; ++i) {
+        String ssid = WiFi.SSID(i);
+        int32_t rssi = WiFi.RSSI(i);
+        for (size_t j = 0; j < WIFI_COUNT; ++j) {
+          if (isValidWifiCred(j) && ssid == WIFI_LIST[j].ssid && rssi > bestRssi) {
+            bestRssi = rssi;
+            bestCred = static_cast<int>(j);
+          }
+        }
+      }
+    }
+    WiFi.scanDelete();
+
+    if (bestCred >= 0) {
+      WiFi.begin(WIFI_LIST[bestCred].ssid, WIFI_LIST[bestCred].pass);
+      wifiConnecting = true;
+      wifiConnectDeadlineMs = now + 8000UL;
+      Serial.printf("[WIFI] Menyambung ke %s (%ld dBm)...\n", WIFI_LIST[bestCred].ssid,
+                    static_cast<long>(bestRssi));
+    } else {
+      lastWifiAttemptDoneMs = now;
+    }
+    return;
+  }
+
+  if (lastWifiAttemptDoneMs == 0 || static_cast<long>(now - lastWifiAttemptDoneMs) >= 12000L) {
+    bool hasValid = false;
+    for (size_t i = 0; i < WIFI_COUNT; ++i) {
+      if (isValidWifiCred(i)) { hasValid = true; break; }
+    }
+    if (hasValid) {
+      WiFi.scanNetworks(true /* async */);
+      wifiScanning = true;
+    } else {
+      lastWifiAttemptDoneMs = now;
+    }
+  }
+}
+
 void setup() {
   Serial.begin(115200);
   Serial2.begin(115200, SERIAL_8N1, PIN_UART_RX, PIN_UART_TX);
@@ -761,12 +854,7 @@ void setup() {
 
   delay(250);
   WiFi.mode(WIFI_STA);
-  for (size_t i = 0; i < WIFI_COUNT; ++i) {
-    if (strcmp(WIFI_LIST[i].ssid, "WIFI_KOS_ANDA") != 0 &&
-        strcmp(WIFI_LIST[i].ssid, "HOTSPOT_HP_KAMPUS") != 0) {
-      wifiMulti.addAP(WIFI_LIST[i].ssid, WIFI_LIST[i].pass);
-    }
-  }
+  WiFi.setAutoReconnect(false);
 
   tlsClient.setInsecure();
   mqtt.setServer(SECRET_MQTT_HOST, SECRET_MQTT_PORT);
@@ -829,24 +917,7 @@ void loop() {
     publishStatus(true);
   }
 
-  if (wifiMulti.run() == WL_CONNECTED) {
-    if (!wasWifiConnected) {
-      wasWifiConnected = true;
-      if (currentExpr == DoorExpr::OFFLINE) currentExpr = DoorExpr::IDLE;
-      Serial.printf("[WIFI] Terhubung! IP=%s\n", WiFi.localIP().toString().c_str());
-    }
-    maintainMqtt();
-    publishStatus(false);
-  } else {
-    if (wasWifiConnected) {
-      wasWifiConnected = false;
-      if (doorLocked && currentExpr == DoorExpr::IDLE) currentExpr = DoorExpr::OFFLINE;
-    }
-    if (now - lastWifiLogMs >= 5000) {
-      lastWifiLogMs = now;
-      Serial.printf("[WIFI] Menunggu koneksi Wi-Fi (status=%d)...\n", WiFi.status());
-    }
-  }
+  maintainWifiNonBlocking(now);
 
   oledUi.render(buildOledState(now));
 }
