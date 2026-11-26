@@ -68,6 +68,7 @@ class FaceEngine:
         self._last_sface_ts = 0.0
         self._last_enrolled_sig: tuple[tuple[int, str], ...] = ()
         self._cached_tracks: list[tuple[float, float, str, str, float]] = []
+        self._det_input_size: tuple[int, int] = (320, 240)
 
     def load(self) -> None:
         with self._det_lock, self._rec_lock:
@@ -86,6 +87,7 @@ class FaceEngine:
                 cv2.dnn.DNN_BACKEND_OPENCV,
                 cv2.dnn.DNN_TARGET_CPU,
             )
+            self._det_input_size = (320, 240)
             self._recognizer = cv2.FaceRecognizerSF.create(
                 str(fr_path),
                 "",
@@ -176,7 +178,9 @@ class FaceEngine:
 
         with self._det_lock:
             assert self._detector is not None
-            self._detector.setInputSize((w, h))
+            if (w, h) != self._det_input_size:
+                self._detector.setInputSize((w, h))
+                self._det_input_size = (w, h)
             _, faces = self._detector.detect(frame)
 
         if faces is None or len(faces) == 0:
@@ -272,7 +276,9 @@ class FaceEngine:
 
         with self._det_lock:
             assert self._detector is not None
-            self._detector.setInputSize((w, h))
+            if (w, h) != self._det_input_size:
+                self._detector.setInputSize((w, h))
+                self._det_input_size = (w, h)
             _, faces = self._detector.detect(img)
             if faces is None or len(faces) == 0:
                 raise ValueError("Tidak ada wajah terdeteksi pada gambar")

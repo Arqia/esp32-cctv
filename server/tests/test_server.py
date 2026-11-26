@@ -20,7 +20,20 @@ SERVER_DIR = Path(__file__).resolve().parents[1]
 if str(SERVER_DIR) not in sys.path:
     sys.path.insert(0, str(SERVER_DIR))
 
-from app import FaceHoldTracker, UDP_HDR_STRUCT, UdpFrameAssembler, create_app, hash_door_pin
+from app import (
+    CTRL_KIND_CMD,
+    CTRL_KIND_EVENT,
+    CTRL_KIND_PIN,
+    CTRL_KIND_STATUS,
+    FaceHoldTracker,
+    UDP_HDR_STRUCT,
+    UdpFrameAssembler,
+    _parse_wake_ip,
+    create_app,
+    hash_door_pin,
+    pack_udp_ctrl,
+    unpack_udp_ctrl,
+)
 from config import load_settings
 from db import Database
 from telegram_bot import TelegramBot
@@ -284,6 +297,94 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(actions, [("setpin", "135790", "111222"), ("alarm", "on", "111222")])
         self.assertTrue(any(m == "answerCallbackQuery" for m, _ in calls))
         bot.stop()
+
+    def test_udp_control_bridge_status_event_cmd_and_pin(self) -> None:
+        with TemporaryDirectory() as tmp:
+            cfg = replace(load_settings(Path(tmp)), udp_host="127.0.0.1", udp_port=0)
+            app = create_app(settings=cfg, engine=StubFaceEngine())
+            with TestClient(app) as client:
+                self.assertGreater(app.state.udp_port, 0)
+                self.assertEqual(client.post("/api/auth/login", json={"pin": cfg.dashboard_pin}).status_code, 200)
+
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as cam_sock:
+                    cam_sock.bind(("127.0.0.1", 0))
+                    cam_sock.settimeout(1.5)
+                    srv_addr = ("127.0.0.1", app.state.udp_port)
+
+                    # Paket HMAC salah harus diabaikan
+                    bad = bytearray(pack_udp_ctrl(CTRL_KIND_STATUS, 1, {"locked": False}, cfg.cam_token))
+                    bad[-1] ^= 0xFF
+                    cam_sock.sendto(bytes(bad), srv_addr)
+                    time.sleep(0.05)
+                    self.assertFalse(client.get("/api/status").json()["esp32dOnline"])
+
+                    # Status dengan pinHash8 berbeda harus menandai online & memicu sync PIN balik
+                    st_pkt = pack_udp_ctrl(
+                        CTRL_KIND_STATUS,
+                        2,
+                        {
+                            "locked": True,
+                            "unlockRemainingSec": 0,
+                            "alarm": False,
+                            "lockoutSec": 0,
+                            "expression": "IDLE",
+                            "flash": False,
+                            "offlinePinReady": True,
+                            "pinHash8": "00000000",
+                        },
+                        cfg.cam_token,
+                    )
+                    cam_sock.sendto(st_pkt, srv_addr)
+
+                    pin_msg = None
+                    deadline = time.monotonic() + 1.5
+                    while time.monotonic() < deadline:
+                        try:
+                            pkt, _ = cam_sock.recvfrom(2048)
+                        except socket.timeout:
+                            break
+                        parsed = unpack_udp_ctrl(pkt, cfg.cam_token)
+                        if parsed and parsed[0] == CTRL_KIND_PIN:
+                            pin_msg = parsed[2]
+                            break
+
+                    self.assertIsNotNone(pin_msg)
+                    self.assertEqual(pin_msg["salt"], app.state.db.get_kv("door_pin_salt"))
+                    self.assertEqual(pin_msg["hash"], app.state.db.get_kv("door_pin_hash"))
+
+                    st = client.get("/api/status").json()
+                    self.assertTrue(st["esp32dOnline"])
+                    self.assertTrue(st["mqttConnected"])
+
+                    # Event duplikat dengan seq sama hanya boleh dicatat 1 kali
+                    ev_pkt = pack_udp_ctrl(CTRL_KIND_EVENT, 77, {"event": "bell"}, cfg.cam_token)
+                    cam_sock.sendto(ev_pkt, srv_addr)
+                    cam_sock.sendto(ev_pkt, srv_addr)
+                    time.sleep(0.1)
+                    bells = [e for e in client.get("/api/events").json()["events"] if e["status"] == "Bell"]
+                    self.assertEqual(len(bells), 1)
+
+                    # Perintah unlock & flash dari API harus dikirim lewat UDP ke CAM
+                    self.assertEqual(client.post("/api/door/unlock").status_code, 200)
+                    self.assertEqual(client.post("/api/door/flash", json={"enabled": True}).status_code, 200)
+                    got_actions: set[str] = set()
+                    deadline = time.monotonic() + 1.5
+                    while time.monotonic() < deadline and len(got_actions) < 2:
+                        try:
+                            pkt, _ = cam_sock.recvfrom(2048)
+                        except socket.timeout:
+                            break
+                        parsed = unpack_udp_ctrl(pkt, cfg.cam_token)
+                        if parsed and parsed[0] == CTRL_KIND_CMD:
+                            got_actions.add(str(parsed[2].get("action", "")))
+                    self.assertIn("unlock", got_actions)
+                    self.assertIn("flash", got_actions)
+
+    def test_parse_wake_ip(self) -> None:
+        self.assertEqual(_parse_wake_ip("192.168.100.20"), "192.168.100.20")
+        self.assertEqual(_parse_wake_ip(" 10.8.0.2 "), "10.8.0.2")
+        self.assertEqual(_parse_wake_ip("bad;rm -rf /"), "")
+        self.assertEqual(_parse_wake_ip(""), "")
 
 
 

@@ -45,6 +45,13 @@ static constexpr unsigned long FRAME_INTERVAL_MS = 66; // ~15 FPS target
 static constexpr size_t UDP_HDR_SIZE = 20;
 static constexpr size_t UDP_CHUNK_MAX = 1280;
 static constexpr size_t UDP_MAX_CHUNKS = 128;
+static constexpr size_t CTRL_HDR_SIZE = 16;
+static constexpr size_t CTRL_MAX_PAYLOAD = 480;
+static constexpr uint16_t UDP_LOCAL_PORT = 3302;
+static constexpr uint8_t CTRL_KIND_STATUS = 1;
+static constexpr uint8_t CTRL_KIND_EVENT = 2;
+static constexpr uint8_t CTRL_KIND_CMD = 3;
+static constexpr uint8_t CTRL_KIND_PIN = 4;
 static constexpr time_t MIN_VALID_EPOCH = 1700000000;
 
 struct ResolutionCandidate {
@@ -74,14 +81,20 @@ const char *activeResName = "VGA";
 bool wifiWasConnected = false;
 bool ntpStarted = false;
 bool wgStarted = false;
-bool wgTryWanFallback = false;
 unsigned long wgStartMs = 0;
 String activeEndpoint = SECRET_WG_WAN_ENDPOINT;
 String currentWgEndpoint;
+uint16_t activeWgPort = SECRET_WG_PORT;
 IPAddress udpTargetIp(SECRET_WG_SERVER_IP);
 uint16_t wgPort = SECRET_WG_PORT;
 uint16_t udpTargetPort = SECRET_UDP_VIDEO_PORT;
 uint32_t frameSeq = 0;
+uint8_t ctrlBuf[CTRL_HDR_SIZE + CTRL_MAX_PAYLOAD + 1];
+bool udpBound = false;
+bool tunnelLinkUp = false;
+uint32_t ctrlTxSeq = 0;
+uint32_t seenRxSeq[16] = {};
+uint8_t seenRxIdx = 0;
 
 String uart1Buf;
 String uart0Buf;
@@ -126,7 +139,7 @@ static bool isWgLinkUp() {
 static String chooseEndpointForNetwork() {
   IPAddress lanIp;
   IPAddress local = WiFi.localIP();
-  if (!wgTryWanFallback && lanIp.fromString(SECRET_WG_LAN_ENDPOINT) &&
+  if (lanIp.fromString(SECRET_WG_LAN_ENDPOINT) &&
       local[0] == lanIp[0] && local[1] == lanIp[1] && local[2] == lanIp[2]) {
     return String(SECRET_WG_LAN_ENDPOINT);
   }
@@ -139,28 +152,15 @@ static void ensureTunnelStarted() {
 #if SECRET_WG_ENABLE
   if (time(nullptr) < MIN_VALID_EPOCH) return;
 
-  if (wgStarted && !isWgLinkUp() && (millis() - wgStartMs >= 15000)) {
-    IPAddress lanIp;
-    IPAddress local = WiFi.localIP();
-    bool onHomeSubnet = lanIp.fromString(SECRET_WG_LAN_ENDPOINT) &&
-                        local[0] == lanIp[0] && local[1] == lanIp[1] && local[2] == lanIp[2];
-    if (onHomeSubnet && activeEndpoint != String(SECRET_WG_LAN_ENDPOINT)) {
-      wgTryWanFallback = !wgTryWanFallback;
-      wg.end();
-      wgStarted = false;
-    } else {
-      wgStartMs = millis();
-    }
-  }
-
   String desired = chooseEndpointForNetwork();
-  if (wgStarted && desired == currentWgEndpoint) return;
+  if (wgStarted && desired == currentWgEndpoint && wgPort == activeWgPort) return;
 
   if (wgStarted) {
     wg.end();
     wgStarted = false;
   }
   currentWgEndpoint = desired;
+  activeWgPort = wgPort;
 
   wg.setDefaultRoute(false);
   IPAddress localWg(SECRET_WG_LOCAL_IP);
@@ -171,6 +171,9 @@ static void ensureTunnelStarted() {
     wgStarted = true;
     wgStartMs = millis();
     udpTargetIp = IPAddress(SECRET_WG_SERVER_IP);
+    if (!udpBound) {
+      udpBound = udpClient.begin(UDP_LOCAL_PORT);
+    }
     Serial.printf("[WG] Tunnel aktif -> endpoint %s:%u | server %s:%u\n",
                   desired.c_str(), wgPort, udpTargetIp.toString().c_str(), udpTargetPort);
     logHeapStats("post-wg");
@@ -183,6 +186,9 @@ static void ensureTunnelStarted() {
   if (parsed.fromString(desired) || WiFi.hostByName(desired.c_str(), parsed)) {
     udpTargetIp = parsed;
     wgStarted = true;
+    if (!udpBound) {
+      udpBound = udpClient.begin(UDP_LOCAL_PORT);
+    }
   }
 #endif
 }
@@ -199,15 +205,18 @@ static void applyEndpointOverride(String rawUrl) {
   }
   int colonPos = rawUrl.indexOf(':');
   String host = (colonPos >= 0) ? rawUrl.substring(0, colonPos) : rawUrl;
+  uint16_t newPort = wgPort;
   if (colonPos >= 0) {
     long p = rawUrl.substring(colonPos + 1).toInt();
-    if (p > 0 && p <= 65535) wgPort = static_cast<uint16_t>(p);
+    if (p > 0 && p <= 65535) newPort = static_cast<uint16_t>(p);
   }
   host.trim();
-  if (host.isEmpty() || host == activeEndpoint) return;
+  if (host.isEmpty() || (host == activeEndpoint && newPort == wgPort)) return;
   activeEndpoint = host;
+  wgPort = newPort;
   Serial.printf("[NET] Endpoint WAN diperbarui: %s:%u\n", activeEndpoint.c_str(), wgPort);
-  if (wgStarted) {
+  String desired = WiFi.isConnected() ? chooseEndpointForNetwork() : activeEndpoint;
+  if (wgStarted && (desired != currentWgEndpoint || wgPort != activeWgPort)) {
     wg.end();
     wgStarted = false;
   }
@@ -247,7 +256,7 @@ static bool initCamera() {
   config.fb_location = CAMERA_FB_IN_DRAM;
   config.grab_mode = CAMERA_GRAB_WHEN_EMPTY;
 
-  Serial.printf("[CAM] PSRAM=%s | Uji alokasi DRAM...\n", psramFound() ? "ADA" : "TIDAK");
+  Serial.println("[CAM] Mode=DRAM x1 (nol PSRAM contention)...");
   for (const auto &cand : RES_CANDIDATES) {
     config.frame_size = cand.fs;
     esp_err_t err = esp_camera_init(&config);
@@ -320,6 +329,88 @@ static bool sendUdpFrame(const uint8_t *buf, size_t len, unsigned int &txErrors)
   return allOk;
 }
 
+static bool sendUdpControl(uint8_t kind, const char *jsonStr, size_t len, int copies) {
+  if (!hmacReady || !tunnelLinkUp || !jsonStr || len == 0 || len > CTRL_MAX_PAYLOAD) return false;
+  uint32_t seq = ++ctrlTxSeq;
+  ctrlBuf[0] = 'E';
+  ctrlBuf[1] = 'C';
+  ctrlBuf[2] = 1;
+  ctrlBuf[3] = kind;
+  ctrlBuf[4] = static_cast<uint8_t>(seq & 0xFF);
+  ctrlBuf[5] = static_cast<uint8_t>((seq >> 8) & 0xFF);
+  ctrlBuf[6] = static_cast<uint8_t>((seq >> 16) & 0xFF);
+  ctrlBuf[7] = static_cast<uint8_t>((seq >> 24) & 0xFF);
+
+  uint8_t digest[32];
+  mbedtls_md_hmac_reset(&hmacCtx);
+  mbedtls_md_hmac_update(&hmacCtx, ctrlBuf, 8);
+  mbedtls_md_hmac_update(&hmacCtx, reinterpret_cast<const uint8_t *>(jsonStr), len);
+  mbedtls_md_hmac_finish(&hmacCtx, digest);
+  memcpy(ctrlBuf + 8, digest, 8);
+  memcpy(ctrlBuf + CTRL_HDR_SIZE, jsonStr, len);
+
+  bool anyOk = false;
+  for (int i = 0; i < copies; ++i) {
+    if (udpClient.beginPacket(udpTargetIp, udpTargetPort)) {
+      udpClient.write(ctrlBuf, CTRL_HDR_SIZE + len);
+      if (udpClient.endPacket() == 1) anyOk = true;
+    }
+    if (i + 1 < copies) delayMicroseconds(1500);
+  }
+  return anyOk;
+}
+
+static void pollUdpControl() {
+  if (!udpBound || !hmacReady) return;
+  for (int n = 0; n < 6; ++n) {
+    int pktLen = udpClient.parsePacket();
+    if (pktLen <= 0) break;
+    if (pktLen <= static_cast<int>(CTRL_HDR_SIZE) ||
+        pktLen > static_cast<int>(CTRL_HDR_SIZE + CTRL_MAX_PAYLOAD)) {
+      udpClient.flush();
+      continue;
+    }
+    int got = udpClient.read(ctrlBuf, pktLen);
+    if (got != pktLen) continue;
+    if (ctrlBuf[0] != 'E' || ctrlBuf[1] != 'C' || ctrlBuf[2] != 1) continue;
+
+    uint8_t kind = ctrlBuf[3];
+    uint32_t seq = static_cast<uint32_t>(ctrlBuf[4]) |
+                   (static_cast<uint32_t>(ctrlBuf[5]) << 8) |
+                   (static_cast<uint32_t>(ctrlBuf[6]) << 16) |
+                   (static_cast<uint32_t>(ctrlBuf[7]) << 24);
+    size_t payLen = static_cast<size_t>(got) - CTRL_HDR_SIZE;
+
+    uint8_t digest[32];
+    mbedtls_md_hmac_reset(&hmacCtx);
+    mbedtls_md_hmac_update(&hmacCtx, ctrlBuf, 8);
+    mbedtls_md_hmac_update(&hmacCtx, ctrlBuf + CTRL_HDR_SIZE, payLen);
+    mbedtls_md_hmac_finish(&hmacCtx, digest);
+
+    uint8_t diff = 0;
+    for (int i = 0; i < 8; ++i) diff |= (ctrlBuf[8 + i] ^ digest[i]);
+    if (diff != 0) continue;
+
+    bool dup = false;
+    for (size_t i = 0; i < 16; ++i) {
+      if (seenRxSeq[i] == seq) {
+        dup = true;
+        break;
+      }
+    }
+    if (dup) continue;
+    seenRxSeq[seenRxIdx++ & 15U] = seq;
+
+    ctrlBuf[got] = '\0';
+    const char *jsonStr = reinterpret_cast<const char *>(ctrlBuf + CTRL_HDR_SIZE);
+    if (kind == CTRL_KIND_CMD) {
+      Serial1.printf("CMD:%s\n", jsonStr);
+    } else if (kind == CTRL_KIND_PIN) {
+      Serial1.printf("PIN:%s\n", jsonStr);
+    }
+  }
+}
+
 static void handleUartCommand(String cmd) {
   cmd.trim();
   if (cmd == "FLASH:1") {
@@ -330,6 +421,10 @@ static void handleUartCommand(String cmd) {
     Serial.println("[UART1 RX] Flash OFF");
   } else if (cmd.startsWith("URL:")) {
     applyEndpointOverride(cmd.substring(4));
+  } else if (cmd.startsWith("STAT:")) {
+    sendUdpControl(CTRL_KIND_STATUS, cmd.c_str() + 5, cmd.length() - 5, 1);
+  } else if (cmd.startsWith("EVT:")) {
+    sendUdpControl(CTRL_KIND_EVENT, cmd.c_str() + 4, cmd.length() - 4, 2);
   }
 }
 
@@ -351,6 +446,7 @@ static void drainCommands(Stream &port, String &buf) {
 
 void setup() {
   Serial.begin(115200);
+  Serial1.setRxBufferSize(1024);
   Serial1.begin(115200, SERIAL_8N1, PIN_UART_RX, PIN_UART_TX);
 
   pinMode(PIN_FLASH_LED, OUTPUT);
@@ -359,6 +455,7 @@ void setup() {
   delay(250);
   Serial.println("\n=== ESP32-CAM Smart Door Vision (VGA UDP + WireGuard) ===");
   frameSeq = esp_random();
+  ctrlTxSeq = esp_random();
   initHmac();
   cameraReady = initCamera();
 
@@ -378,8 +475,9 @@ void setup() {
 void loop() {
   drainCommands(Serial1, uart1Buf);
   drainCommands(Serial, uart0Buf);
+  pollUdpControl();
 
-  bool wifiOk = (wifiMulti.run() == WL_CONNECTED);
+  bool wifiOk = (WiFi.status() == WL_CONNECTED) || (wifiMulti.run() == WL_CONNECTED);
   if (wifiOk != wifiWasConnected) {
     wifiWasConnected = wifiOk;
     if (wifiOk) {
@@ -396,7 +494,6 @@ void loop() {
       logHeapStats("post-wifi");
     } else {
       Serial.println("[WIFI] Terputus");
-      wgTryWanFallback = false;
       if (wgStarted) {
         wg.end();
         wgStarted = false;
@@ -406,6 +503,7 @@ void loop() {
   if (wifiOk) {
     ensureTunnelStarted();
   }
+  tunnelLinkUp = wifiOk && isWgLinkUp();
 
   unsigned long now = millis();
   if (!cameraReady) {
@@ -421,6 +519,7 @@ void loop() {
   }
 
   if (static_cast<long>(now - nextFrameAfterMs) < 0) {
+    pollUdpControl();
     delay(2);
     return;
   }
@@ -434,6 +533,10 @@ void loop() {
     }
     return;
   }
+  if (fb->len <= 4 || fb->buf[0] != 0xFF || fb->buf[1] != 0xD8) {
+    esp_camera_fb_return(fb);
+    return;
+  }
 
   static unsigned int winFrames = 0;
   static unsigned int winTxErrors = 0;
@@ -441,7 +544,7 @@ void loop() {
 
   size_t fbLen = fb->len;
   unsigned long sendMs = 0;
-  bool tunnelUp = wifiOk && isWgLinkUp();
+  bool tunnelUp = tunnelLinkUp;
   if (tunnelUp) {
     unsigned long tSend = millis();
     sendUdpFrame(fb->buf, fbLen, winTxErrors);
@@ -457,7 +560,11 @@ void loop() {
   if (finishMs - lastHeartbeatMs >= 2000) {
     float txFps = (winFrames * 1000.0f) / max(1UL, finishMs - lastHeartbeatMs);
     lastHeartbeatMs = finishMs;
-    Serial1.printf("CAM_OK:%u\n", fbLen);
+    Serial1.printf("CAM_OK:%u:%.1f:%s:%d:%u:%s\n",
+                   static_cast<unsigned>(fbLen), txFps,
+                   tunnelUp ? "up" : (wgStarted ? "hs" : "off"),
+                   wifiOk ? WiFi.RSSI() : 0, winTxErrors,
+                   wifiOk ? WiFi.localIP().toString().c_str() : "-");
     Serial.printf("[CAM] %s %uB | fps=%.1f | wg=%s | ep=%s | send=%lums (max=%lums) | tx_err=%u | free=%u | rssi=%d\n",
                   activeResName, fbLen, txFps,
                   tunnelUp ? "up" : (wgStarted ? "hs" : "off"),

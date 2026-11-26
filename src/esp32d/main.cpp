@@ -1,11 +1,10 @@
 #include <Arduino.h>
 #include <ArduinoJson.h>
 #include <Preferences.h>
-#include <PubSubClient.h>
-#include <WiFi.h>
-#include <WiFiClientSecure.h>
-#include <WiFiMulti.h>
+#include <cstdio>
 #include <mbedtls/sha256.h>
+
+#include "tft_ui.h"
 
 #if __has_include("secrets.h")
 #include "secrets.h"
@@ -17,7 +16,7 @@
 #define SECRET_DOOR_PIN "654321"
 #endif
 
-// Pinout ESP32-D Smart Door (sesuai PLAN.md — bebas strapping & input-only)
+// Pinout ESP32-D Smart Door (sesuai PLAN.md — bebas strapping & input-only; pin TFT/Touch via build_flags)
 static constexpr uint8_t PIN_UART_RX = 16;    // Terhubung ke ESP32-CAM TX (GPIO 14)
 static constexpr uint8_t PIN_UART_TX = 17;    // Terhubung ke ESP32-CAM RX (GPIO 15)
 static constexpr uint8_t PIN_LED_RED = 26;    // Indikator TERKUNCI
@@ -31,6 +30,10 @@ static constexpr unsigned long BELL_TIMEOUT_MS = 15000;
 static constexpr unsigned long DENY_DISPLAY_MS = 5000;
 static constexpr unsigned long INTRUDER_HOLD_MS = 3000;
 static constexpr unsigned long STATUS_INTERVAL_MS = 2000;
+static constexpr unsigned long CAM_ONLINE_TIMEOUT_MS = 8000;
+static constexpr unsigned long PIN_IDLE_TIMEOUT_MS = 15000;
+static constexpr unsigned long PIN_DIGIT_MASK_MS = 500;
+static constexpr unsigned long PIN_FEEDBACK_MS = 1800;
 static constexpr uint8_t MAX_PIN_FAILS = 3;
 
 enum class DoorExpr {
@@ -54,18 +57,12 @@ static constexpr BeepStep PATTERN_BELL[] = {{120, 80}, {220, 0}};
 static constexpr BeepStep PATTERN_UNLOCK[] = {{70, 60}, {70, 0}};
 static constexpr BeepStep PATTERN_DENY[] = {{350, 0}};
 
-WiFiMulti wifiMulti;
-WiFiClientSecure tlsClient;
-PubSubClient mqtt(tlsClient);
 Preferences prefs;
+TftUi tftUi;
 
-String topicDoorCmd = String(SECRET_MQTT_PREFIX) + "/door/cmd";
-String topicDoorEvent = String(SECRET_MQTT_PREFIX) + "/door/event";
-String topicStatus = String(SECRET_MQTT_PREFIX) + "/status";
-String topicTunnelUrl = String(SECRET_MQTT_PREFIX) + "/config/tunnel_url";
-String topicDoorPin = String(SECRET_MQTT_PREFIX) + "/config/door_pin";
-
-String cachedTunnelUrl;
+String lastCamDiag = "-";
+String usbCmdBuf;
+String camLineBuf;
 String pinSalt;
 String pinHash;
 bool offlinePinReady = false;
@@ -74,11 +71,24 @@ bool doorLocked = true;
 bool flashOn = false;
 bool alarmActive = false;
 bool camOnline = false;
+bool camWifiOk = false;
+bool camLinkUp = false;
+String camIpStr = "-";
 uint8_t pinFailCount = 0;
 
 DoorExpr currentExpr = DoorExpr::IDLE;
 String activeFaceLabel;
 int activeFaceProgress = 0;
+
+// State buffer PIN sentuh & layar info
+String pinBuf;
+bool pinModeActive = false;
+bool infoScreenOpen = false;
+unsigned long pinLastActivityMs = 0;
+char pinLastDigitChar = '\0';
+unsigned long pinMaskAtMs = 0;
+String pinFeedbackMsg;
+unsigned long pinFeedbackUntilMs = 0;
 
 unsigned long unlockUntilMs = 0;
 unsigned long lockoutUntilMs = 0;
@@ -86,9 +96,12 @@ unsigned long alarmUntilMs = 0;
 unsigned long exprUntilMs = 0;
 unsigned long lastCamHeartbeatMs = 0;
 unsigned long lastStatusPublishMs = 0;
-unsigned long lastMqttAttemptMs = 0;
-unsigned long lastWifiLogMs = 0;
-bool wasWifiConnected = false;
+
+static bool isServerLinkUp(unsigned long now) {
+  return (lastCamHeartbeatMs > 0) &&
+         (static_cast<long>(now - lastCamHeartbeatMs) < static_cast<long>(CAM_ONLINE_TIMEOUT_MS)) &&
+         camLinkUp;
+}
 
 // State engine buzzer non-blocking
 const BeepStep *beepSeq = nullptr;
@@ -110,6 +123,70 @@ static const char *exprToString(DoorExpr e) {
     case DoorExpr::OFFLINE: return "OFFLINE";
     default: return "IDLE";
   }
+}
+
+static TftExpr mapTftExpr(DoorExpr e) {
+  switch (e) {
+    case DoorExpr::VERIFYING: return TftExpr::VERIFYING;
+    case DoorExpr::UNLOCKED: return TftExpr::UNLOCKED;
+    case DoorExpr::INTRUDER: return TftExpr::INTRUDER;
+    case DoorExpr::BELL_RINGING: return TftExpr::BELL_RINGING;
+    case DoorExpr::ACCESS_DENIED: return TftExpr::ACCESS_DENIED;
+    case DoorExpr::LOCKOUT: return TftExpr::LOCKOUT;
+    case DoorExpr::OFFLINE: return TftExpr::OFFLINE;
+    default: return TftExpr::IDLE;
+  }
+}
+
+static TftUiState buildTftState(unsigned long now) {
+  TftUiState st;
+  st.nowMs = now;
+  bool camAlive = (lastCamHeartbeatMs > 0) &&
+                  (static_cast<long>(now - lastCamHeartbeatMs) < static_cast<long>(CAM_ONLINE_TIMEOUT_MS));
+  st.locked = doorLocked;
+  st.alarm = alarmActive;
+  st.wifiOk = camAlive && camWifiOk;
+  st.mqttOk = camAlive && camLinkUp;
+  st.camOnline = camAlive;
+  st.offlinePinReady = offlinePinReady;
+  st.unlockRemainingSec = (!doorLocked && static_cast<long>(unlockUntilMs - now) > 0)
+                              ? static_cast<int>((unlockUntilMs - now + 999) / 1000)
+                              : 0;
+  st.lockoutSec = (static_cast<long>(lockoutUntilMs - now) > 0)
+                      ? static_cast<int>((lockoutUntilMs - now + 999) / 1000)
+                      : 0;
+  st.faceProgressPct = activeFaceProgress;
+  snprintf(st.faceLabel, sizeof(st.faceLabel), "%s", activeFaceLabel.c_str());
+
+  if (camAlive && !camIpStr.isEmpty() && camIpStr != "-") {
+    snprintf(st.ipStr, sizeof(st.ipStr), "%s", camIpStr.c_str());
+  } else {
+    snprintf(st.ipStr, sizeof(st.ipStr), "Offline");
+  }
+
+  if (infoScreenOpen) {
+    st.screen = TftScreen::SYSTEM_INFO;
+  } else if (pinModeActive) {
+    st.screen = TftScreen::PIN_ENTRY;
+  } else {
+    st.screen = TftScreen::FACE;
+  }
+
+  st.expr = mapTftExpr(currentExpr);
+  st.pinLen = static_cast<uint8_t>(min<size_t>(pinBuf.length(), 6));
+  st.pinLastChar =
+      (pinLastDigitChar != '\0' && static_cast<long>(pinMaskAtMs - now) > 0) ? pinLastDigitChar : '\0';
+  st.pinAttemptsLeft = (pinFailCount < MAX_PIN_FAILS) ? (MAX_PIN_FAILS - pinFailCount) : 0;
+  if (pinModeActive) {
+    long remPinMs = static_cast<long>(PIN_IDLE_TIMEOUT_MS) - static_cast<long>(now - pinLastActivityMs);
+    st.pinTimeoutRemSec = (remPinMs > 0) ? static_cast<int>((remPinMs + 999) / 1000) : 0;
+  } else {
+    st.pinTimeoutRemSec = 0;
+  }
+  if (pinFeedbackUntilMs > 0 && static_cast<long>(pinFeedbackUntilMs - now) > 0) {
+    snprintf(st.pinFeedback, sizeof(st.pinFeedback), "%s", pinFeedbackMsg.c_str());
+  }
+  return st;
 }
 
 static String sha256Hex(const String &input) {
@@ -160,6 +237,15 @@ static void loadPinFromNvs() {
     prefs.putString("hash", pinHash);
   }
   offlinePinReady = true;
+}
+
+static void clearPinInputState() {
+  pinBuf = "";
+  pinModeActive = false;
+  pinLastActivityMs = 0;
+  pinLastDigitChar = '\0';
+  pinFeedbackUntilMs = 0;
+  pinFeedbackMsg = "";
 }
 
 static void applyLockLeds() {
@@ -234,23 +320,23 @@ static void setFlash(bool on) {
 }
 
 static void publishDoorEvent(const char *evName, const char *source = "", int attemptsLeft = -1) {
-  if (!mqtt.connected()) return;
   JsonDocument doc;
   doc["event"] = evName;
   if (source && source[0] != '\0') doc["source"] = source;
   if (attemptsLeft >= 0) doc["attemptsLeft"] = attemptsLeft;
   char buf[160];
-  size_t n = serializeJson(doc, buf, sizeof(buf));
-  mqtt.publish(topicDoorEvent.c_str(), reinterpret_cast<const uint8_t *>(buf), n, false);
+  size_t n = serializeJson(doc, buf, sizeof(buf) - 1);
+  buf[n] = '\0';
+  Serial2.printf("EVT:%s\n", buf);
 }
 
 static void publishStatus(bool force = false) {
-  if (!mqtt.connected()) return;
   unsigned long now = millis();
   if (!force && (now - lastStatusPublishMs < STATUS_INTERVAL_MS)) return;
   lastStatusPublishMs = now;
 
-  camOnline = (now - lastCamHeartbeatMs) < 5000 && lastCamHeartbeatMs > 0;
+  camOnline = (lastCamHeartbeatMs > 0) &&
+              (static_cast<long>(now - lastCamHeartbeatMs) < static_cast<long>(CAM_ONLINE_TIMEOUT_MS));
   int unlockRem = (!doorLocked && static_cast<long>(unlockUntilMs - now) > 0)
                       ? static_cast<int>((unlockUntilMs - now + 999) / 1000)
                       : 0;
@@ -267,16 +353,20 @@ static void publishStatus(bool force = false) {
   doc["flash"] = flashOn;
   doc["offlinePinReady"] = offlinePinReady;
   doc["camOnline"] = camOnline;
+  doc["pinHash8"] = pinHash.substring(0, 8);
 
-  char buf[224];
-  size_t n = serializeJson(doc, buf, sizeof(buf));
-  mqtt.publish(topicStatus.c_str(), reinterpret_cast<const uint8_t *>(buf), n, false);
+  char buf[256];
+  size_t n = serializeJson(doc, buf, sizeof(buf) - 1);
+  buf[n] = '\0';
+  Serial2.printf("STAT:%s\n", buf);
 }
 
 static void unlockDoor(const char *source, unsigned long durationMs = DEFAULT_UNLOCK_MS) {
   doorLocked = false;
   pinFailCount = 0;
   lockoutUntilMs = 0;
+  clearPinInputState();
+  infoScreenOpen = false;
   if (alarmActive) setAlarm(false);
   unlockUntilMs = millis() + durationMs;
   currentExpr = DoorExpr::UNLOCKED;
@@ -286,6 +376,7 @@ static void unlockDoor(const char *source, unsigned long durationMs = DEFAULT_UN
   Serial.printf("[DOOR] TERBUKA (%lus) | sumber=%s\n", durationMs / 1000UL, source);
   publishDoorEvent("unlocked", source);
   publishStatus(true);
+  tftUi.render(buildTftState(millis()), false);
 }
 
 static void lockDoor(bool silent = false) {
@@ -293,7 +384,7 @@ static void lockDoor(bool silent = false) {
   doorLocked = true;
   unlockUntilMs = 0;
   if (currentExpr == DoorExpr::UNLOCKED) {
-    currentExpr = wasWifiConnected ? DoorExpr::IDLE : DoorExpr::OFFLINE;
+    currentExpr = isServerLinkUp(millis()) ? DoorExpr::IDLE : DoorExpr::OFFLINE;
   }
   applyLockLeds();
   if (wasOpen && !silent) {
@@ -301,36 +392,48 @@ static void lockDoor(bool silent = false) {
     publishDoorEvent("locked");
   }
   publishStatus(true);
+  tftUi.render(buildTftState(millis()), false);
 }
 
 static void triggerBell() {
-  if (static_cast<long>(lockoutUntilMs - millis()) > 0) return;
+  unsigned long now = millis();
+  clearPinInputState();
+  infoScreenOpen = false;
+
+  if (static_cast<long>(lockoutUntilMs - now) > 0) {
+    Serial.println("[DOOR] BEL DITEKAN (saat lockout)");
+    publishDoorEvent("bell");
+    publishStatus(true);
+    return;
+  }
+
   currentExpr = DoorExpr::BELL_RINGING;
-  exprUntilMs = millis() + BELL_TIMEOUT_MS;
+  exprUntilMs = now + BELL_TIMEOUT_MS;
   playPattern(PATTERN_BELL, sizeof(PATTERN_BELL) / sizeof(PATTERN_BELL[0]));
   Serial.println("[DOOR] BEL DITEKAN");
   publishDoorEvent("bell");
   publishStatus(true);
+  tftUi.render(buildTftState(now), false);
 }
 
-static void submitPin(const String &candidate) {
+static bool submitPin(const String &candidate) {
   unsigned long now = millis();
   if (static_cast<long>(lockoutUntilMs - now) > 0) {
     playPattern(PATTERN_DENY, 1);
     Serial.println("[PIN] Sedang lockout 30 detik!");
-    return;
+    return false;
   }
   if (!offlinePinReady || candidate.length() != 6) {
     playPattern(PATTERN_DENY, 1);
     Serial.println("[PIN] Format PIN harus 6 digit");
-    return;
+    return false;
   }
 
   String computed = sha256Hex(pinSalt + ":" + candidate);
   if (constantTimeEquals(computed, pinHash)) {
     publishDoorEvent("pin_ok", "pin");
     unlockDoor("pin", DEFAULT_UNLOCK_MS);
-    return;
+    return true;
   }
 
   ++pinFailCount;
@@ -341,113 +444,192 @@ static void submitPin(const String &candidate) {
     lockoutUntilMs = now + LOCKOUT_DURATION_MS;
     currentExpr = DoorExpr::LOCKOUT;
     exprUntilMs = lockoutUntilMs;
+    clearPinInputState();
     setAlarm(true, LOCKOUT_DURATION_MS);
     publishDoorEvent("pin_lockout", "pin", 0);
     publishStatus(true);
+    tftUi.render(buildTftState(now), false);
   } else {
     playPattern(PATTERN_DENY, 1);
     publishDoorEvent("pin_fail", "pin", left);
   }
+  return false;
 }
 
-static void onMqttMessage(char *topic, byte *payload, unsigned int length) {
-  String msg;
-  msg.reserve(length + 1);
-  for (unsigned int i = 0; i < length; ++i) {
-    msg += static_cast<char>(payload[i]);
+static void handleDigitInput(char digit, unsigned long now) {
+  if (static_cast<long>(lockoutUntilMs - now) > 0) {
+    playPattern(PATTERN_DENY, 1);
+    return;
   }
-  msg.trim();
+  infoScreenOpen = false;
+  pinModeActive = true;
+  pinLastActivityMs = now;
+  pinFeedbackUntilMs = 0;
+  pinFeedbackMsg = "";
 
-  String t(topic);
-  if (t == topicTunnelUrl) {
-    if (!msg.isEmpty()) {
-      cachedTunnelUrl = msg;
-      Serial2.printf("URL:%s\n", cachedTunnelUrl.c_str());
-      Serial.printf("[MQTT] Endpoint diteruskan ke CAM: %s\n", cachedTunnelUrl.c_str());
+  if (pinBuf.length() < 6) {
+    pinBuf += digit;
+    pinLastDigitChar = digit;
+    pinMaskAtMs = now + PIN_DIGIT_MASK_MS;
+    playPattern(PATTERN_KEY, 1);
+    Serial.printf("[TOUCH] digit masuk (len=%u/6)\n", static_cast<unsigned>(pinBuf.length()));
+  }
+
+  if (pinBuf.length() >= 6) {
+    String candidate = pinBuf;
+    pinBuf = "";
+    pinLastDigitChar = '\0';
+    if (!submitPin(candidate) && static_cast<long>(lockoutUntilMs - now) <= 0) {
+      pinModeActive = true;
+      pinFeedbackMsg = "PIN SALAH!";
+      pinFeedbackUntilMs = now + PIN_FEEDBACK_MS;
+      pinLastActivityMs = now;
     }
+  }
+}
+
+static void handleTouchEvent(TftTouchEvent ev, unsigned long now) {
+  if (ev == TftTouchEvent::NONE) return;
+
+  if (ev >= TftTouchEvent::DIGIT_0 && ev <= TftTouchEvent::DIGIT_9) {
+    char d = static_cast<char>('0' + (static_cast<uint8_t>(ev) - static_cast<uint8_t>(TftTouchEvent::DIGIT_0)));
+    handleDigitInput(d, now);
     return;
   }
 
-  if (t == topicDoorPin) {
-    JsonDocument doc;
-    if (deserializeJson(doc, msg) == DeserializationError::Ok) {
-      const char *s = doc["salt"] | "";
-      const char *h = doc["hash"] | "";
-      if (strlen(s) > 0 && strlen(h) == 64) {
+  switch (ev) {
+    case TftTouchEvent::BELL:
+      triggerBell();
+      break;
+    case TftTouchEvent::INFO_TOGGLE:
+      playPattern(PATTERN_KEY, 1);
+      infoScreenOpen = !infoScreenOpen;
+      if (infoScreenOpen) clearPinInputState();
+      break;
+    case TftTouchEvent::CALIBRATE:
+      playPattern(PATTERN_KEY, 1);
+      tftUi.runTouchCalibration(prefs);
+      infoScreenOpen = false;
+      break;
+    case TftTouchEvent::LOCK_NOW:
+      if (!doorLocked) {
+        playPattern(PATTERN_KEY, 1);
+        lockDoor();
+      }
+      break;
+    case TftTouchEvent::LOCKED_OUT_TAP:
+      playPattern(PATTERN_DENY, 1);
+      Serial.println("[PIN] Diblokir selama LOCKOUT");
+      break;
+    case TftTouchEvent::PIN_OPEN:
+      if (static_cast<long>(lockoutUntilMs - now) > 0) {
+        playPattern(PATTERN_DENY, 1);
+        break;
+      }
+      infoScreenOpen = false;
+      pinModeActive = true;
+      pinBuf = "";
+      pinLastDigitChar = '\0';
+      pinFeedbackMsg = "";
+      pinFeedbackUntilMs = 0;
+      pinLastActivityMs = now;
+      playPattern(PATTERN_KEY, 1);
+      break;
+    case TftTouchEvent::PIN_CANCEL:
+      clearPinInputState();
+      playPattern(PATTERN_KEY, 1);
+      break;
+    case TftTouchEvent::PIN_CLR:
+      pinBuf = "";
+      pinLastDigitChar = '\0';
+      pinFeedbackUntilMs = 0;
+      pinFeedbackMsg = "";
+      pinLastActivityMs = now;
+      playPattern(PATTERN_KEY, 1);
+      break;
+    case TftTouchEvent::PIN_OK: {
+      if (!pinModeActive) break;
+      if (pinBuf.length() < 6) {
+        playPattern(PATTERN_DENY, 1);
+        pinFeedbackMsg = "Butuh 6 digit!";
+        pinFeedbackUntilMs = now + PIN_FEEDBACK_MS;
+        pinLastActivityMs = now;
+        break;
+      }
+      String cand = pinBuf;
+      pinBuf = "";
+      pinLastDigitChar = '\0';
+      if (!submitPin(cand) && static_cast<long>(lockoutUntilMs - now) <= 0) {
+        pinModeActive = true;
+        pinFeedbackMsg = "PIN SALAH!";
+        pinFeedbackUntilMs = now + PIN_FEEDBACK_MS;
+        pinLastActivityMs = now;
+      }
+      break;
+    }
+    default:
+      break;
+  }
+}
+
+static void handleServerPin(const String &msg) {
+  JsonDocument doc;
+  if (deserializeJson(doc, msg) == DeserializationError::Ok) {
+    const char *s = doc["salt"] | "";
+    const char *h = doc["hash"] | "";
+    if (strlen(s) > 0 && strlen(h) == 64) {
+      if (String(s) != pinSalt || String(h) != pinHash) {
         savePinHash(String(s), String(h));
         Serial.println("[NVS] Hash PIN pintu diperbarui dari fvault");
-        publishStatus(true);
       }
-    }
-    return;
-  }
-
-  if (t == topicDoorCmd) {
-    JsonDocument doc;
-    if (deserializeJson(doc, msg) != DeserializationError::Ok) return;
-    String action = doc["action"] | "";
-
-    if (action == "unlock") {
-      const char *src = doc["source"] | "remote";
-      unsigned long durSec = doc["durationSec"] | 5;
-      durSec = constrain(durSec, 2UL, 30UL);
-      unlockDoor(src, durSec * 1000UL);
-    } else if (action == "lock") {
-      lockDoor();
-    } else if (action == "deny") {
-      currentExpr = DoorExpr::ACCESS_DENIED;
-      exprUntilMs = millis() + DENY_DISPLAY_MS;
-      playPattern(PATTERN_DENY, 1);
-      Serial.println("[DOOR] Akses ditolak pemilik");
       publishStatus(true);
-    } else if (action == "alarm") {
-      bool on = doc["enabled"] | false;
-      setAlarm(on, ALARM_MAX_DURATION_MS);
-      Serial.printf("[ALARM] %s\n", on ? "NYALA" : "MATI");
-      publishStatus(true);
-    } else if (action == "flash") {
-      setFlash(doc["enabled"] | false);
-      publishStatus(true);
-    } else if (action == "face_state") {
-      if (!doorLocked || currentExpr == DoorExpr::LOCKOUT || currentExpr == DoorExpr::BELL_RINGING) {
-        return;
-      }
-      String fs = doc["state"] | "idle";
-      activeFaceLabel = doc["label"] | "";
-      activeFaceProgress = doc["progressPct"] | 0;
-      if (fs == "verifying") {
-        currentExpr = DoorExpr::VERIFYING;
-        exprUntilMs = millis() + 2000;
-      } else if (fs == "intruder") {
-        currentExpr = DoorExpr::INTRUDER;
-        exprUntilMs = millis() + INTRUDER_HOLD_MS;
-      } else if (fs == "idle") {
-        currentExpr = DoorExpr::IDLE;
-        exprUntilMs = 0;
-      }
     }
   }
 }
 
-static void maintainMqtt() {
-  if (strcmp(SECRET_MQTT_HOST, "xxx.emqxsl.com") == 0) return;
-  if (mqtt.connected()) {
-    mqtt.loop();
-    return;
-  }
-  unsigned long now = millis();
-  if (now - lastMqttAttemptMs < 4000) return;
-  lastMqttAttemptMs = now;
+static void handleServerCommand(const String &msg) {
+  JsonDocument doc;
+  if (deserializeJson(doc, msg) != DeserializationError::Ok) return;
+  String action = doc["action"] | "";
 
-  String clientId = "esp32d-" + String(static_cast<uint32_t>(ESP.getEfuseMac()), HEX);
-  if (mqtt.connect(clientId.c_str(), SECRET_MQTT_USER, SECRET_MQTT_PASS)) {
-    Serial.println("[MQTT] Terhubung ke broker TLS");
-    mqtt.subscribe(topicTunnelUrl.c_str(), 1);
-    mqtt.subscribe(topicDoorPin.c_str(), 1);
-    mqtt.subscribe(topicDoorCmd.c_str(), 1);
+  if (action == "unlock") {
+    const char *src = doc["source"] | "remote";
+    unsigned long durSec = doc["durationSec"] | 5;
+    durSec = constrain(durSec, 2UL, 30UL);
+    unlockDoor(src, durSec * 1000UL);
+  } else if (action == "lock") {
+    lockDoor();
+  } else if (action == "deny") {
+    currentExpr = DoorExpr::ACCESS_DENIED;
+    exprUntilMs = millis() + DENY_DISPLAY_MS;
+    playPattern(PATTERN_DENY, 1);
+    Serial.println("[DOOR] Akses ditolak pemilik");
     publishStatus(true);
-  } else {
-    Serial.printf("[MQTT] Gagal konek rc=%d\n", mqtt.state());
+  } else if (action == "alarm") {
+    bool on = doc["enabled"] | false;
+    setAlarm(on, ALARM_MAX_DURATION_MS);
+    Serial.printf("[ALARM] %s\n", on ? "NYALA" : "MATI");
+    publishStatus(true);
+  } else if (action == "flash") {
+    setFlash(doc["enabled"] | false);
+    publishStatus(true);
+  } else if (action == "face_state") {
+    if (!doorLocked || currentExpr == DoorExpr::LOCKOUT || currentExpr == DoorExpr::BELL_RINGING) {
+      return;
+    }
+    String fs = doc["state"] | "idle";
+    activeFaceLabel = doc["label"] | "";
+    activeFaceProgress = doc["progressPct"] | 0;
+    if (fs == "verifying") {
+      currentExpr = DoorExpr::VERIFYING;
+      exprUntilMs = millis() + 2000;
+    } else if (fs == "intruder") {
+      currentExpr = DoorExpr::INTRUDER;
+      exprUntilMs = millis() + INTRUDER_HOLD_MS;
+    } else if (fs == "idle") {
+      currentExpr = DoorExpr::IDLE;
+      exprUntilMs = 0;
+    }
   }
 }
 
@@ -455,28 +637,86 @@ static void handleCameraLine(String line) {
   line.trim();
   if (line.isEmpty()) return;
   if (line.startsWith("CAM_OK:")) {
-    bool wasOffline = (lastCamHeartbeatMs == 0) || (millis() - lastCamHeartbeatMs > 5000);
     lastCamHeartbeatMs = millis();
-    if (wasOffline && !cachedTunnelUrl.isEmpty()) {
-      Serial2.printf("URL:%s\n", cachedTunnelUrl.c_str());
+    lastCamDiag = line.substring(7);
+    // Format: <len>:<fps>:<wg>:<rssi>:<tx_err>[:<ip>]
+    int c1 = lastCamDiag.indexOf(':');
+    int c2 = (c1 >= 0) ? lastCamDiag.indexOf(':', c1 + 1) : -1;
+    int c3 = (c2 >= 0) ? lastCamDiag.indexOf(':', c2 + 1) : -1;
+    int c4 = (c3 >= 0) ? lastCamDiag.indexOf(':', c3 + 1) : -1;
+    int c5 = (c4 >= 0) ? lastCamDiag.indexOf(':', c4 + 1) : -1;
+    if (c2 >= 0 && c3 > c2) {
+      String wg = lastCamDiag.substring(c2 + 1, c3);
+      camLinkUp = (wg == "up");
     }
+    if (c3 >= 0 && c4 > c3) {
+      camWifiOk = (lastCamDiag.substring(c3 + 1, c4).toInt() != 0);
+    }
+    if (c5 > c4) {
+      camIpStr = lastCamDiag.substring(c5 + 1);
+    }
+    if (camLinkUp && currentExpr == DoorExpr::OFFLINE) {
+      currentExpr = DoorExpr::IDLE;
+    }
+    return;
+  }
+  if (line.startsWith("CMD:")) {
+    handleServerCommand(line.substring(4));
+    return;
+  }
+  if (line.startsWith("PIN:")) {
+    handleServerPin(line.substring(4));
     return;
   }
   Serial.printf("[UART2 RX <- CAM] %s\n", line.c_str());
 }
 
+static void drainSerialLines(Stream &port, String &buf, void (*handler)(String)) {
+  while (port.available()) {
+    char ch = static_cast<char>(port.read());
+    if (ch == '\n' || ch == '\r') {
+      if (!buf.isEmpty()) {
+        handler(buf);
+        buf = "";
+      }
+    } else if (buf.length() >= 256) {
+      buf = "";
+    } else {
+      buf += ch;
+    }
+  }
+}
+
 static void handleUsbCommand(String cmd) {
   cmd.trim();
   if (cmd.isEmpty()) return;
+  unsigned long now = millis();
   if (cmd == "u") {
     unlockDoor("serial", DEFAULT_UNLOCK_MS);
   } else if (cmd == "l") {
     lockDoor();
   } else if (cmd == "b") {
     triggerBell();
+  } else if (cmd == "c") {
+    tftUi.runTouchCalibration(prefs);
   } else if (cmd.startsWith("p")) {
     playPattern(PATTERN_KEY, 1);
     submitPin(cmd.substring(1));
+  } else if (cmd.startsWith("k") && cmd.length() >= 2) {
+    char c = cmd[1];
+    if (c >= '0' && c <= '9') {
+      handleDigitInput(c, now);
+    } else if (c == 'A') {
+      handleTouchEvent(TftTouchEvent::BELL, now);
+    } else if (c == 'B') {
+      handleTouchEvent(TftTouchEvent::INFO_TOGGLE, now);
+    } else if (c == 'C') {
+      handleTouchEvent(TftTouchEvent::PIN_CLR, now);
+    } else if (c == 'D') {
+      handleTouchEvent(pinModeActive ? TftTouchEvent::PIN_CANCEL : TftTouchEvent::LOCK_NOW, now);
+    } else if (c == '#') {
+      handleTouchEvent(pinModeActive ? TftTouchEvent::PIN_OK : TftTouchEvent::PIN_OPEN, now);
+    }
   } else if (cmd == "a1") {
     setAlarm(true, ALARM_MAX_DURATION_MS);
     publishStatus(true);
@@ -490,16 +730,21 @@ static void handleUsbCommand(String cmd) {
     setFlash(false);
     publishStatus(true);
   } else if (cmd == "s") {
-    Serial.printf("[STATE] locked=%d expr=%s alarm=%d wifi=%d mqtt=%d nvsPin=%d\n",
+    bool camAlive = (lastCamHeartbeatMs > 0) &&
+                  (static_cast<long>(now - lastCamHeartbeatMs) < static_cast<long>(CAM_ONLINE_TIMEOUT_MS));
+    Serial.printf("[STATE] locked=%d expr=%s alarm=%d wifi=%d link=%d cam=%d nvsPin=%d touchCal=%d camDiag=%s\n",
                   doorLocked ? 1 : 0, exprToString(currentExpr), alarmActive ? 1 : 0,
-                  wasWifiConnected ? 1 : 0, mqtt.connected() ? 1 : 0, offlinePinReady ? 1 : 0);
+                  (camAlive && camWifiOk) ? 1 : 0, (camAlive && camLinkUp) ? 1 : 0, camAlive ? 1 : 0,
+                  offlinePinReady ? 1 : 0, tftUi.isCalibrated() ? 1 : 0, lastCamDiag.c_str());
+    tftUi.printDiag();
   } else {
-    Serial.println("Perintah uji: u (unlock) | l (lock) | b (bel) | p<6digit> (PIN) | a1/a0 | f1/f0 | s");
+    Serial.println("Perintah uji: u | l | b | c | p<6digit> | k<0-9/A/B/C/D/#> | a1/a0 | f1/f0 | s");
   }
 }
 
 void setup() {
   Serial.begin(115200);
+  Serial2.setRxBufferSize(1024);
   Serial2.begin(115200, SERIAL_8N1, PIN_UART_RX, PIN_UART_TX);
 
   pinMode(PIN_LED_RED, OUTPUT);
@@ -509,33 +754,35 @@ void setup() {
   applyLockLeds();
   loadPinFromNvs();
 
+  tftUi.begin(prefs);
+
   delay(250);
-  WiFi.mode(WIFI_STA);
-  for (size_t i = 0; i < WIFI_COUNT; ++i) {
-    if (strcmp(WIFI_LIST[i].ssid, "WIFI_KOS_ANDA") != 0 &&
-        strcmp(WIFI_LIST[i].ssid, "HOTSPOT_HP_KAMPUS") != 0) {
-      wifiMulti.addAP(WIFI_LIST[i].ssid, WIFI_LIST[i].pass);
-    }
-  }
-
-  tlsClient.setInsecure();
-  mqtt.setServer(SECRET_MQTT_HOST, SECRET_MQTT_PORT);
-  mqtt.setBufferSize(512);
-  mqtt.setCallback(onMqttMessage);
-
-  Serial.println("\n=== ESP32-D Smart Door Controller (Tahap 1: 2 LED + Buzzer + NVS PIN) ===");
-  Serial.println("Perintah uji serial: u | l | b | p<6digit> | a1/a0 | f1/f0 | s");
+  Serial.println("\n=== ESP32-D Smart Door Controller (Tahap 2: ILI9341 320x240 Touch + EVE | Single-Radio UART) ===");
+  Serial.println("Perintah uji serial: u | l | b | c | p<6digit> | k<tombol> | a1/a0 | f1/f0 | s");
+  tftUi.render(buildTftState(millis()), true);
 }
 
 void loop() {
   unsigned long now = millis();
   updateBuzzer(now);
 
-  if (Serial.available()) {
-    handleUsbCommand(Serial.readStringUntil('\n'));
+  TftTouchEvent touchEv = tftUi.pollTouch(now);
+  if (touchEv != TftTouchEvent::NONE) {
+    handleTouchEvent(touchEv, now);
   }
-  if (Serial2.available()) {
-    handleCameraLine(Serial2.readStringUntil('\n'));
+
+  drainSerialLines(Serial, usbCmdBuf, handleUsbCommand);
+  drainSerialLines(Serial2, camLineBuf, handleCameraLine);
+
+  if (pinLastDigitChar != '\0' && static_cast<long>(now - pinMaskAtMs) >= 0) {
+    pinLastDigitChar = '\0';
+  }
+  if (pinModeActive && static_cast<long>(now - pinLastActivityMs) >= static_cast<long>(PIN_IDLE_TIMEOUT_MS)) {
+    clearPinInputState();
+  }
+  if (pinFeedbackUntilMs > 0 && static_cast<long>(now - pinFeedbackUntilMs) >= 0) {
+    pinFeedbackUntilMs = 0;
+    pinFeedbackMsg = "";
   }
 
   // Auto-relock setelah 5 detik terbuka
@@ -547,7 +794,7 @@ void loop() {
   if (currentExpr == DoorExpr::LOCKOUT && static_cast<long>(now - lockoutUntilMs) >= 0) {
     lockoutUntilMs = 0;
     setAlarm(false);
-    currentExpr = wasWifiConnected ? DoorExpr::IDLE : DoorExpr::OFFLINE;
+    currentExpr = isServerLinkUp(now) ? DoorExpr::IDLE : DoorExpr::OFFLINE;
     publishStatus(true);
   }
 
@@ -555,26 +802,14 @@ void loop() {
   if (exprUntilMs > 0 && currentExpr != DoorExpr::UNLOCKED && currentExpr != DoorExpr::LOCKOUT &&
       static_cast<long>(now - exprUntilMs) >= 0) {
     exprUntilMs = 0;
-    currentExpr = wasWifiConnected ? DoorExpr::IDLE : DoorExpr::OFFLINE;
+    currentExpr = isServerLinkUp(now) ? DoorExpr::IDLE : DoorExpr::OFFLINE;
     publishStatus(true);
   }
 
-  if (wifiMulti.run() == WL_CONNECTED) {
-    if (!wasWifiConnected) {
-      wasWifiConnected = true;
-      if (currentExpr == DoorExpr::OFFLINE) currentExpr = DoorExpr::IDLE;
-      Serial.printf("[WIFI] Terhubung! IP=%s\n", WiFi.localIP().toString().c_str());
-    }
-    maintainMqtt();
-    publishStatus(false);
-  } else {
-    if (wasWifiConnected) {
-      wasWifiConnected = false;
-      if (doorLocked && currentExpr == DoorExpr::IDLE) currentExpr = DoorExpr::OFFLINE;
-    }
-    if (now - lastWifiLogMs >= 5000) {
-      lastWifiLogMs = now;
-      Serial.printf("[WIFI] Menunggu koneksi Wi-Fi (status=%d)...\n", WiFi.status());
-    }
+  if (!isServerLinkUp(now) && doorLocked && currentExpr == DoorExpr::IDLE && exprUntilMs == 0 && now >= 12000UL) {
+    currentExpr = DoorExpr::OFFLINE;
   }
+  publishStatus(false);
+
+  tftUi.render(buildTftState(now));
 }

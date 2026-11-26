@@ -55,6 +55,7 @@ class Settings:
     udp_port: int
     wg_port: int
     wg_endpoint: str
+    cam_lan_ip: str
     enable_tunnel: bool
     dashboard_pin: str
     door_pin: str
@@ -120,6 +121,7 @@ def load_settings(base_dir: Path | None = None) -> Settings:
         udp_port=int(get("udp_port", "3301")),
         wg_port=int(get("wg_port", "51820")),
         wg_endpoint=get("wg_endpoint", ""),
+        cam_lan_ip=get("cam_lan_ip", ""),
         enable_tunnel=get("enable_tunnel", "false").lower() in ("1", "true", "yes"),
         dashboard_pin=get("dashboard_pin", "123456"),
         door_pin=get("door_pin", "654321"),

@@ -6,6 +6,8 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import asynccontextmanager
 import hashlib
 import hmac
+import ipaddress
+import json
 import os
 from pathlib import Path
 import secrets
@@ -46,10 +48,54 @@ UDP_VERSION = 1
 UDP_MAX_CHUNKS = 128
 UDP_MAX_IN_FLIGHT = 4
 UDP_FRAME_TIMEOUT_SEC = 0.4
+CTRL_HDR_STRUCT = struct.Struct("<2sBBI8s")
+CTRL_MAGIC = b"EC"
+CTRL_VERSION = 1
+CTRL_KIND_STATUS = 1
+CTRL_KIND_EVENT = 2
+CTRL_KIND_CMD = 3
+CTRL_KIND_PIN = 4
+
+
+def pack_udp_ctrl(kind: int, seq: int, payload: dict[str, Any], token: str) -> bytes:
+    raw = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    prefix = struct.pack("<2sBBI", CTRL_MAGIC, CTRL_VERSION, kind, seq & 0xFFFFFFFF)
+    tag = hmac.new(token.encode("utf-8"), prefix + raw, hashlib.sha256).digest()[:8]
+    return prefix + tag + raw
+
+
+def unpack_udp_ctrl(datagram: bytes, token: str) -> tuple[int, int, dict[str, Any]] | None:
+    if len(datagram) <= CTRL_HDR_STRUCT.size:
+        return None
+    magic, ver, kind, seq, tag = CTRL_HDR_STRUCT.unpack_from(datagram, 0)
+    if magic != CTRL_MAGIC or ver != CTRL_VERSION:
+        return None
+    raw = datagram[CTRL_HDR_STRUCT.size :]
+    expected = hmac.new(token.encode("utf-8"), datagram[:8] + raw, hashlib.sha256).digest()[:8]
+    if not hmac.compare_digest(tag, expected):
+        return None
+    try:
+        obj = json.loads(raw.decode("utf-8"))
+    except Exception:
+        return None
+    if not isinstance(obj, dict):
+        return None
+    return kind, seq, obj
 
 
 def hash_door_pin(pin: str, salt: str) -> str:
     return hashlib.sha256(f"{salt}:{pin}".encode("utf-8")).hexdigest()
+
+
+def _parse_wake_ip(raw: str) -> str:
+    s = raw.strip()
+    if not s:
+        return ""
+    try:
+        ip = ipaddress.ip_address(s)
+        return str(ip) if ip.version == 4 else ""
+    except ValueError:
+        return ""
 
 
 class UdpFrameAssembler:
@@ -59,6 +105,7 @@ class UdpFrameAssembler:
         self._key = cam_token.encode("utf-8")
         self._frames: dict[int, dict[str, Any]] = {}
         self._completed: deque[int] = deque(maxlen=16)
+        self.incomplete_dropped = 0
 
     def feed(self, datagram: bytes, now: float | None = None) -> bytes | None:
         if len(datagram) <= UDP_HDR_STRUCT.size:
@@ -78,12 +125,14 @@ class UdpFrameAssembler:
         stale = [k for k, v in self._frames.items() if t - v["ts"] > UDP_FRAME_TIMEOUT_SEC]
         for k in stale:
             del self._frames[k]
+            self.incomplete_dropped += 1
 
         entry = self._frames.get(fid)
         if entry is None:
             while len(self._frames) >= UDP_MAX_IN_FLIGHT:
                 oldest = min(self._frames.items(), key=lambda item: item[1]["ts"])[0]
                 del self._frames[oldest]
+                self.incomplete_dropped += 1
             entry = {"total": total, "ts": t, "chunks": {}}
             self._frames[fid] = entry
         elif entry["total"] != total:
@@ -258,6 +307,8 @@ def create_app(
         "enrolled": db.load_embeddings(),
         "last_ui_push_ts": 0.0,
         "last_db_future": None,
+        "door_pin_salt": pin_salt,
+        "door_pin_hash": pin_hash,
     }
 
     stream_queues: set[asyncio.Queue[bytes]] = set()
@@ -266,7 +317,13 @@ def create_app(
     active_cam_ws: WebSocket | None = None
     main_loop: asyncio.AbstractEventLoop | None = None
     assembler = UdpFrameAssembler(cfg.cam_token)
-    udp_queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=1)
+    udp_queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=2)
+    udp_transport_ref: asyncio.DatagramTransport | None = None
+    cam_udp_addr: tuple[str, int] | None = None
+    cam_udp_last_ts = 0.0
+    ctrl_tx_seq = 0
+    seen_evt_seqs: deque[int] = deque(maxlen=32)
+    last_pin_sync_mono = 0.0
     face_tracker = FaceHoldTracker(
         hold_sec=cfg.face_unlock_hold_sec,
         grace_sec=cfg.face_unlock_grace_sec,
@@ -275,6 +332,7 @@ def create_app(
     ingest_stats: dict[str, Any] = {
         "proc_count": 0,
         "dropped": 0,
+        "mjpeg_dropped": 0,
         "last_rx_mono": 0.0,
         "rx_gap_max": 0.0,
         "last_perf_mono": time.monotonic(),
@@ -290,15 +348,54 @@ def create_app(
             db.record_event, label, status, score, jpeg, cfg.max_snapshots
         )
 
+    def _safe_udp_sendto(pkt: bytes, addr: tuple[str, int]) -> None:
+        if udp_transport_ref is None:
+            return
+        try:
+            udp_transport_ref.sendto(pkt, addr)
+        except Exception:
+            pass
+
+    def _send_udp_ctrl(kind: int, payload: dict[str, Any], burst: int = 1) -> bool:
+        nonlocal ctrl_tx_seq
+        if (
+            udp_transport_ref is None
+            or cam_udp_addr is None
+            or (time.monotonic() - cam_udp_last_ts) >= 15.0
+            or main_loop is None
+            or not main_loop.is_running()
+        ):
+            return False
+        ctrl_tx_seq += 1
+        pkt = pack_udp_ctrl(kind, ctrl_tx_seq, payload, cfg.cam_token)
+        addr = cam_udp_addr
+        main_loop.call_soon_threadsafe(_safe_udp_sendto, pkt, addr)
+        if burst > 1:
+            for delay in (0.04, 0.10):
+                main_loop.call_soon_threadsafe(main_loop.call_later, delay, _safe_udp_sendto, pkt, addr)
+        return True
+
+    def _send_door_cmd(payload: dict[str, Any]) -> bool:
+        burst = 1 if payload.get("action") == "face_state" else 3
+        u = _send_udp_ctrl(CTRL_KIND_CMD, payload, burst=burst)
+        m = mqtt_bridge.publish_door_cmd(payload)
+        return u or m
+
+    def _send_door_pin(salt: str, h: str) -> bool:
+        u = _send_udp_ctrl(CTRL_KIND_PIN, {"salt": salt, "hash": h}, burst=3)
+        m = mqtt_bridge.publish_door_pin(salt, h)
+        return u or m
+
     def build_status_snapshot() -> dict:
         now = time.time()
         cam_online = (now - float(state["last_frame_ts"])) < 4.0
         d = state["esp32d"]
         d_online = bool(d["online"]) and (now - float(d["lastSeen"])) < 10.0
+        wg_ctrl_ok = cam_udp_addr is not None and (time.monotonic() - cam_udp_last_ts) < 10.0
         return {
             "camOnline": cam_online,
             "esp32dOnline": d_online,
-            "mqttConnected": mqtt_bridge.connected,
+            "mqttConnected": mqtt_bridge.connected or wg_ctrl_ok,
             "telegramConfigured": tg_bot.configured,
             "fps": round(float(state["fps"]), 1),
             "inferMs": round(float(state["infer_ms"]), 1),
@@ -334,7 +431,7 @@ def create_app(
         d["locked"] = False
         d["unlockRemainingSec"] = cfg.door_unlock_duration_sec
         d["expression"] = "UNLOCKED"
-        sent = mqtt_bridge.publish_door_cmd(
+        sent = _send_door_cmd(
             {
                 "action": "unlock",
                 "source": source,
@@ -354,21 +451,21 @@ def create_app(
         d["locked"] = True
         d["unlockRemainingSec"] = 0
         d["expression"] = "IDLE"
-        sent = mqtt_bridge.publish_door_cmd({"action": "lock"})
+        sent = _send_door_cmd({"action": "lock"})
         _schedule_broadcast()
         return sent
 
     def _trigger_alarm(enabled: bool) -> bool:
         d = state["esp32d"]
         d["alarm"] = enabled
-        sent = mqtt_bridge.publish_door_cmd({"action": "alarm", "enabled": enabled})
+        sent = _send_door_cmd({"action": "alarm", "enabled": enabled})
         _schedule_broadcast()
         return sent
 
     def _trigger_deny() -> bool:
         d = state["esp32d"]
         d["expression"] = "ACCESS_DENIED"
-        sent = mqtt_bridge.publish_door_cmd({"action": "deny", "reason": "Ditolak pemilik"})
+        sent = _send_door_cmd({"action": "deny", "reason": "Ditolak pemilik"})
         _schedule_broadcast()
         return sent
 
@@ -380,7 +477,9 @@ def create_app(
         new_hash = hash_door_pin(clean, new_salt)
         db.set_kv("door_pin_salt", new_salt)
         db.set_kv("door_pin_hash", new_hash)
-        return mqtt_bridge.publish_door_pin(new_salt, new_hash)
+        state["door_pin_salt"] = new_salt
+        state["door_pin_hash"] = new_hash
+        return _send_door_pin(new_salt, new_hash)
 
     def on_mqtt_status(msg: dict) -> None:
         d = state["esp32d"]
@@ -559,7 +658,7 @@ def create_app(
         ):
             state["last_face_cmd_sig"] = sig
             state["last_face_cmd_ts"] = now_rx
-            mqtt_bridge.publish_door_cmd(
+            _send_door_cmd(
                 {
                     "action": "face_state",
                     "state": f_state,
@@ -583,7 +682,7 @@ def create_app(
             if q.full():
                 try:
                     q.get_nowait()
-                    ingest_stats["dropped"] += 1
+                    ingest_stats["mjpeg_dropped"] += 1
                 except asyncio.QueueEmpty:
                     pass
             try:
@@ -604,22 +703,54 @@ def create_app(
         mono_now = time.monotonic()
         dt_perf = mono_now - float(ingest_stats["last_perf_mono"])
         if dt_perf >= 10.0:
+            inc_drop = assembler.incomplete_dropped
+            assembler.incomplete_dropped = 0
             print(
-                f"[PERF] fps={ingest_stats['proc_count'] / dt_perf:.1f} drop={ingest_stats['dropped']} "
-                f"infer_ms={infer_ms:.1f} rx_gap_max_ms={ingest_stats['rx_gap_max']:.0f}",
+                f"[PERF] fps={ingest_stats['proc_count'] / dt_perf:.1f} q_drop={ingest_stats['dropped']} "
+                f"mjpeg_drop={ingest_stats['mjpeg_dropped']} inc={inc_drop} infer_ms={infer_ms:.1f} "
+                f"rx_gap_max_ms={ingest_stats['rx_gap_max']:.0f}",
                 flush=True,
             )
             ingest_stats["proc_count"] = 0
             ingest_stats["dropped"] = 0
+            ingest_stats["mjpeg_dropped"] = 0
             ingest_stats["rx_gap_max"] = 0.0
             ingest_stats["last_perf_mono"] = mono_now
         return True
 
     class _UdpVideoProtocol(asyncio.DatagramProtocol):
         def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:
+            nonlocal cam_udp_addr, cam_udp_last_ts, last_pin_sync_mono
+            if data.startswith(CTRL_MAGIC):
+                parsed = unpack_udp_ctrl(data, cfg.cam_token)
+                if parsed is None:
+                    return
+                cam_udp_addr = addr
+                cam_udp_last_ts = time.monotonic()
+                kind, seq, msg = parsed
+                if kind == CTRL_KIND_STATUS:
+                    on_mqtt_status(msg)
+                    if (
+                        msg.get("pinHash8") != state["door_pin_hash"][:8]
+                        and (cam_udp_last_ts - last_pin_sync_mono) >= 3.0
+                    ):
+                        last_pin_sync_mono = cam_udp_last_ts
+                        _send_udp_ctrl(
+                            CTRL_KIND_PIN,
+                            {"salt": state["door_pin_salt"], "hash": state["door_pin_hash"]},
+                            burst=2,
+                        )
+                elif kind == CTRL_KIND_EVENT:
+                    if seq not in seen_evt_seqs:
+                        seen_evt_seqs.append(seq)
+                        on_door_event(msg)
+                return
+
             jpeg = assembler.feed(data)
             if jpeg is None:
                 return
+            cam_udp_addr = addr
+            cam_udp_last_ts = time.monotonic()
             if udp_queue.full():
                 try:
                     udp_queue.get_nowait()
@@ -641,10 +772,25 @@ def create_app(
         seen_esp32d = False
         prev_cam = False
         prev_esp32d = False
+        wake_ip = _parse_wake_ip(cfg.cam_lan_ip)
+        last_wake_mono = 0.0
         while True:
             await asyncio.sleep(5.0)
             snap = build_status_snapshot()
             cam_now = bool(snap["camOnline"])
+            if not cam_now and wake_ip:
+                now_m = time.monotonic()
+                if (now_m - last_wake_mono) >= 10.0:
+                    last_wake_mono = now_m
+                    try:
+                        proc = await asyncio.create_subprocess_exec(
+                            "ping", "-c", "1", "-W", "1", wake_ip,
+                            stdout=asyncio.subprocess.DEVNULL,
+                            stderr=asyncio.subprocess.DEVNULL,
+                        )
+                        await asyncio.wait_for(proc.wait(), timeout=2.5)
+                    except (OSError, asyncio.TimeoutError):
+                        pass
             d_now = bool(snap["esp32dOnline"])
             if cam_now:
                 if seen_cam and not prev_cam:
@@ -669,7 +815,7 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        nonlocal main_loop
+        nonlocal main_loop, udp_transport_ref
         main_loop = asyncio.get_running_loop()
         mqtt_bridge.publish_door_pin(pin_salt, pin_hash)
         mqtt_bridge.start()
@@ -682,7 +828,13 @@ def create_app(
                 _UdpVideoProtocol,
                 local_addr=(cfg.udp_host, cfg.udp_port),
             )
+            udp_transport_ref = udp_transport
             sock = udp_transport.get_extra_info("socket")
+            if sock is not None:
+                try:
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1048576)
+                except OSError:
+                    pass
             app.state.udp_port = sock.getsockname()[1] if sock else cfg.udp_port
             udp_worker_task = asyncio.create_task(_udp_worker())
 
@@ -710,6 +862,7 @@ def create_app(
         except asyncio.CancelledError:
             pass
         if udp_transport is not None:
+            udp_transport_ref = None
             udp_transport.close()
         if udp_worker_task is not None:
             udp_worker_task.cancel()
@@ -805,7 +958,7 @@ def create_app(
     @app.post("/api/door/flash", dependencies=[Depends(require_auth)])
     async def door_flash(body: ToggleBody) -> dict:
         state["esp32d"]["flash"] = body.enabled
-        sent = mqtt_bridge.publish_door_cmd({"action": "flash", "enabled": body.enabled})
+        sent = _send_door_cmd({"action": "flash", "enabled": body.enabled})
         await broadcast_status()
         return {"ok": True, "sent": sent, "flash": body.enabled}
 

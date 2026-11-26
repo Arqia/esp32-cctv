@@ -4,13 +4,12 @@ Dokumen ini berisi rangkuman arsitektur perangkat keras, firmware mikrokontroler
 
 - **Konteks Proyek:** Tugas Akhir Mata Kuliah Mikroprosesor dan Mikrokontroler (IoT *Edge-to-Server Computer Vision*, Smart Door Offline/Online, & Notifikasi Telegram).
 - **Rancangan Lengkap:** Lihat cetak biru arsitektur di [PLAN.md](PLAN.md).
-- **Status Saat Ini (21 November 2026):**
-  - **Transport Cara 2 (`WireGuard wg0 + chunked HMAC-UDP VGA 640×480 DRAM` + Dashboard Tailscale):** Terverifikasi live di LAN (`9,4 FPS`, `drop=0`) maupun WAN hotspot seluler (`5,2–7,8 FPS`, `drop=0` via `IPv4 Port Mapping 51820/udp`).
-  - **Smart Door Tahap 1 (`LED 2-warna + Buzzer Aktif + Telegram Bot + HeroUI v3 Web`):**
-    - Backend `server/` terdeploy & aktif di `fvault` (`iot-cctv.service` di `100.69.251.58:3300`), lulus `9/9` unit test Python.
-    - Web Dashboard `web/` (HeroUI v3 tema monokrom + merah `--danger`) lulus `7/7` tes End-to-End Playwright dan terdeploy di `/home/farrel/iot-cctv/public/`.
-    - Firmware `src/esp32cam/main.cpp` dan `src/esp32d/main.cpp` sudah tercompile bersih (`pio run -e esp32d -e esp32cam`), menunggu board dihubungkan ke `COM9`/`COM10` untuk *flashing* dan uji hardware meja.
-  - **Tahap 2 (Layar Sentuh `ILI9341 2,8"` + `XPT2046` + Wajah Robot):** Menunggu paket layar tiba.
+- **Status Saat Ini (27 November 2026):**
+  - **Transport & Ceiling Hardware:** `ESP32-CAM` `VGA 640×480 DRAM x1` (`15 MHz XCLK`, `1280B` chunks, `802.11g`) via `WireGuard wg0` (`51820/udp`) + `HMAC-UDP` (`3301/udp`) mencapai batas maksimal stabil **`9,4 FPS`, `tx_err=0`, `q_drop=0`, `inc=0`, `rx_gap_max_ms=125–206 ms`** di LAN (`ping 4,4–13,7 ms`). *(Catatan: `CAMERA_FB_IN_PSRAM` terbukti memicu kontensi DMA/Wi-Fi `errno 12 ENOMEM`.)*
+  - **Arsitektur Single-Radio (Final):** Wi-Fi/MQTT di `ESP32-D` dimatikan total (`RAM 8,6%`, `Flash 31,4%`) untuk menghilangkan interferensi RF jarak dekat di dalam casing 3D-print. Seluruh perintah (`unlock`, `lock`, `flash`, `alarm`, `deny`, `face_state`), status, event, dan sinkronisasi PIN NVS berjalan dua arah lewat **`ESP32-D ↔ UART2/UART1 (IO14/IO15/GND) ↔ ESP32-CAM ↔ WireGuard UDP (:3301/:3302, magic 'EC' HMAC-SHA256) ↔ fvault`** (`MqttBridge` tetap dipertahankan sebagai *fallback* sisi server).
+  - **Tahap 2 (`ILI9341 2,4"` + `XPT2046` + Wajah Robot EVE 2.5D):** Terverifikasi live di `COM9` (`idD3=0x41009341`, `SPI 16 MHz`, Touch `2 MHz` + Z pre-check, keypad PIN 6-digit NVS offline, tombol `[BEL]`, dan remote `Flash`/`Unlock 5s` + auto-relock `IDLE`).
+  - **Backend `server/` & Web `web/`:** `server/` aktif di `fvault` (`100.69.251.58:3300`, dilengkapi auto-wake ARP `cam_lan_ip`), lulus unit test Python; Web Dashboard HeroUI v3 terdeploy di `/home/farrel/iot-cctv/public/`.
+  - **Status Hardware Saat Ini:** `ESP32-CAM` (`OV2640`), `ESP32-D`, dan `ILI9341` **100% sehat**. Modul **`ESP32-CAM-MB` lama mengalami kerusakan komponen SMD** (asap/bau bakar pada sisi kiri `CH340`) dan harus diganti `ESP32-CAM-MB` baru (atau diberi catu daya langsung `5V 2A–3A` + elko `470 µF 16V`) sebelum demo/presentasi.
 
 ---
 
@@ -22,11 +21,11 @@ Sistem memisahkan beban akuisisi citra (*Edge Vision*) dari logika pintu, antarm
 | Komponen | Peran Utama | Catatan Teknis |
 |---|---|---|
 | **Board 1: AI-Thinker ESP32-CAM** | *Vision & Flash Node* (Kamera OV2640) | Streaming `VGA 640×480 JPEG` DRAM (`15 MHz XCLK`) via WireGuard `wg0` + chunked HMAC-UDP. `computeMotionCentroid` (`esp_jpg_decode`) dihapus untuk membebaskan DRAM & meningkatkan kelancaran FPS. Slot MicroSD dinonaktifkan agar `GPIO 4` (Flash LED) & `GPIO 14/15` (`UART1`) bebas bentrok. |
-| **Board 2: ESP32-D (`ESP32-WROOM-32D` DevKit)** | *Master Smart Door Controller* | Menjalankan *Door State Machine*, verifikasi PIN 6-digit offline (salted `SHA-256` di NVS), 2 LED indikator solenoid, Buzzer Aktif, komunikasi `EMQX MQTT TLS`, `UART2` ke `ESP32-CAM`, serta driver layar `ILI9341 + XPT2046` (Tahap 2). |
-| **Jalur Antar-Board** | Kabel Serial `UART` Langsung + Daya | 4 kabel antara ESP32-D (`UART2`) dan ESP32-CAM (`UART1`): `TX2`/`RX2` silang, `5V`, dan `GND`. |
+| **Board 2: ESP32-D (`ESP32-WROOM-32D` DevKit)** | *Master Smart Door Controller* | Menjalankan *Door State Machine*, verifikasi PIN 6-digit offline (salted `SHA-256` di NVS), 2 LED indikator solenoid, Buzzer Aktif, `UART2` ke `ESP32-CAM` (**Wi-Fi & MQTT dimatikan**), serta driver layar `ILI9341 + XPT2046` (`eve_tft_rle.h`, `tft_ui.cpp`). |
+| **Jalur Antar-Board** | Kabel Serial `UART` + Common `GND` | 3 kabel sinyal antara `ESP32-D` (`GPIO 16/17/GND`) dan `ESP32-CAM` (`IO14/IO15/GND`). **Jangan** menyelipkan kabel di dalam soket *female* `ESP32-CAM-MB`; solder 3 titik di bawah PCB MB baru atau pakai header terpisah + catu daya paralel. |
 | **Aktuator Prototipe (Tahap 1)** | **2 LED (`Merah` & `Hijau`) + Buzzer Aktif** | Tanpa servo & tanpa solenoid fisik di meja; pin `LED Hijau (GPIO 27)` disiapkan agar kelak tinggal diparalel/diganti Relay 1-channel ke solenoid 12V. |
-| **Layar & Sentuh (Tahap 2)** | **ILI9341 2,8" SPI + XPT2046 Touch** | Modul PCB merah 14-pin (`320×240` Landscape), menampilkan wajah robot ekspresif, keypad PIN 6-digit, dan tombol `[BEL]`. |
-| **Catu Daya** | 1x Adaptor Eksternal `5V` (`2A–3A`) | Menyuplai ESP32-D (`VIN`/`5V`) dan ESP32-CAM (`5V`) secara paralel dengan **Common `GND`** saat live streaming Wi-Fi. *(Cabut jalur `+5V` adaptor pada board yang sedang dicolok USB laptop).* |
+| **Layar & Sentuh (Tahap 2)** | **ILI9341 2,4" SPI + XPT2046 Touch** | Modul PCB `320×240` Landscape (`idD3=0x41009341`), menampilkan wajah robot EVE 2.5D, keypad PIN 6-digit, tombol `[BEL]`, dan `INFO`. |
+| **Catu Daya** | `5V` Impedansi Rendah (`2A–3A`) | `ESP32-CAM` membutuhkan jalur `5V/GND` pendek/tebal (duduk di `ESP32-CAM-MB` baru, atau kabel tebal + elko `470 µF 16V` langsung dari adaptor `5V 2A–3A` — **jangan** disuplai lewat jumper tipis `20 cm` tunggal atau lewat pin `VIN` `ESP32-D`). |
 
 ### 1.2 Tabel Pinout & Wiring Lengkap (`ESP32-D` + `ESP32-CAM`)
 
@@ -90,11 +89,10 @@ Sistem memisahkan beban akuisisi citra (*Edge Vision*) dari logika pintu, antarm
   - `web/` (`npm run build` + `npm run test:e2e`): **7/7 passed** (`10.1s`), bundle terdeploy ke `/home/farrel/iot-cctv/public/` (`GET http://100.69.251.58:3300/` → `200`, `/api/health` → `{"ok":true}`).
   - PlatformIO (`pio run -e esp32d -e esp32cam`): sukses tanpa error.
 
-### 3.2 Langkah Berikutnya (Hardware Meja & Telegram)
-1. *(Opsional)* Isi `telegram_enabled: true`, `telegram_bot_token`, dan `telegram_chat_ids` pada `/home/farrel/iot-cctv/secrets/config.json` di `fvault`, lalu `systemctl --user restart iot-cctv.service`.
-2. Hubungkan `ESP32-D` (`COM9`) dan `ESP32-CAM` (`COM10`), rakit **LED Merah (`GPIO 26`)**, **LED Hijau (`GPIO 27`)**, dan **Buzzer Aktif (`GPIO 32`)**, lalu flash kedua board.
-3. Uji serial harness di `COM9` (`bell`, `pin123456`, `f1`/`f0`, `s`) serta uji live kamera → tahan wajah Known `3 detik` → `LED Hijau` menyala `5 detik` → `LED Merah` menyala kembali & notifikasi Telegram/Dashboard masuk.
-4. Setelah layar `ILI9341 2,8"` tiba, lanjut **Tahap 2** sesuai [PLAN.md](PLAN.md).
+### 3.2 Langkah Berikutnya (Persiapan Presentasi & Uji Akhir)
+1. **Ganti `ESP32-CAM-MB` baru** (atau pakai adaptor `5V 2A–3A` langsung + elko `470 µF 16V` di `5V`/`GND` kamera), lalu **solder 3 kabel `IO14`, `IO15`, `GND`** ke `ESP32-D` (`GPIO 16/17/GND`).
+2. Setelah daya kamera stabil (`9,4 FPS`), lakukan uji akhir di depan kamera: tahan wajah `Known` `3 detik` → `UNLOCKED` `5 detik` → auto-relock `IDLE`, cek ekspresi `Intruder`, tombol `[BEL]`, serta 3x salah PIN lockout.
+3. *(Opsional)* Isi `telegram_enabled: true`, `telegram_bot_token`, dan `telegram_chat_ids` pada `/home/farrel/iot-cctv/secrets/config.json` di `fvault`, lalu `systemctl --user restart iot-cctv.service`.
 
 ### 3.3 Perintah Cepat Developer (PowerShell)
 
