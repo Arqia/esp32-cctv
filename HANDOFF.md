@@ -8,8 +8,8 @@ Dokumen ini berisi rangkuman arsitektur perangkat keras, firmware mikrokontroler
   - **Transport & Ceiling Hardware:** `ESP32-CAM` `VGA 640×480 DRAM x1` (`15 MHz XCLK`, `1280B` chunks, `802.11g`) via `WireGuard wg0` (`51820/udp`) + `HMAC-UDP` (`3301/udp`) mencapai batas maksimal stabil **`9,4 FPS`, `tx_err=0`, `q_drop=0`, `inc=0`, `rx_gap_max_ms=125–206 ms`** di LAN (`ping 4,4–13,7 ms`). *(Catatan: `CAMERA_FB_IN_PSRAM` terbukti memicu kontensi DMA/Wi-Fi `errno 12 ENOMEM`.)*
   - **Arsitektur Single-Radio (Final):** Wi-Fi/MQTT di `ESP32-D` dimatikan total (`RAM 8,6%`, `Flash 31,4%`) untuk menghilangkan interferensi RF jarak dekat di dalam casing 3D-print. Seluruh perintah (`unlock`, `lock`, `flash`, `alarm`, `deny`, `face_state`), status, event, dan sinkronisasi PIN NVS berjalan dua arah lewat **`ESP32-D ↔ UART2/UART1 (IO14/IO15/GND) ↔ ESP32-CAM ↔ WireGuard UDP (:3301/:3302, magic 'EC' HMAC-SHA256) ↔ fvault`** (`MqttBridge` tetap dipertahankan sebagai *fallback* sisi server).
   - **Tahap 2 (`ILI9341 2,4"` + `XPT2046` + Wajah Robot EVE 2.5D):** Terverifikasi live di `COM9` (`idD3=0x41009341`, `SPI 16 MHz`, Touch `2 MHz` + Z pre-check, keypad PIN 6-digit NVS offline, tombol `[BEL]`, dan remote `Flash`/`Unlock 5s` + auto-relock `IDLE`).
-  - **Backend `server/` & Web `web/`:** `server/` aktif di `fvault` (`100.69.251.58:3300`, dilengkapi auto-wake ARP `cam_lan_ip`), lulus unit test Python; Web Dashboard HeroUI v3 terdeploy di `/home/farrel/iot-cctv/public/`.
-  - **Status Hardware Saat Ini:** `ESP32-CAM` (`OV2640`), `ESP32-D`, dan `ILI9341` **100% sehat**. Modul **`ESP32-CAM-MB` lama mengalami kerusakan komponen SMD** (asap/bau bakar pada sisi kiri `CH340`) dan harus diganti `ESP32-CAM-MB` baru (atau diberi catu daya langsung `5V 2A–3A` + elko `470 µF 16V`) sebelum demo/presentasi.
+  - **Backend `server/` & Web `web/`:** `server/` aktif di `fvault` (`100.69.251.58:3300`, dilengkapi auto-wake ARP `cam_lan_ip`), lulus **14/14** unit test Python; Web Dashboard HeroUI v3 terdeploy di `/home/farrel/iot-cctv/public/`.
+  - **Status Hardware & E2E Terbaru:** `ESP32-CAM-MB` baru (`COM3`) sudah terpasang dan kabel `IO14`/`IO15` disolder di bawah PCB MB. **Temuan penting pinout:** Pin 8 di bawah `U0T` pada `ESP32-CAM` adalah **`GND/R` (`RESET`/`EN`)**, bukan `GND` — menghubungkannya ke `GND` `ESP32-D` menahan kamera dalam mode reset. Dengan jalur Pin 8 dilepas dan kedua board memakai 1 powerbank 2-port (*shared USB ground*), sistem terverifikasi live **`9,4 FPS`, `ping 3,95–5,71 ms`, `tx_err=0`, `q_drop=0`, `inc=0`**, serta **E2E Telegram Bot aktif** (`/status`, `/snapshot`, `/unlock`, tombol fisik `[BEL]` → foto + `[Buka Pintu]`).
 
 ---
 
@@ -63,10 +63,15 @@ Sistem memisahkan beban akuisisi citra (*Edge Vision*) dari logika pintu, antarm
   - Auth & Stream: `POST /api/auth/login`, `POST /api/auth/logout`, `GET /api/auth/me`, `GET /api/stream`, `WS /ws/ui`, `GET /api/health`.
   - Kendali Smart Door: `POST /api/door/unlock`, `POST /api/door/lock`, `POST /api/door/alarm`, `POST /api/door/flash`, `POST /api/door/pin`, `POST /api/telegram/test`.
   - Data & Wajah: `GET/POST/DELETE /api/faces`, `GET /api/events` (kategori: `Known`, `Intruder`, `Bell`, `PinOk`, `PinLockout`, `RemoteUnlock`, `DeviceStatus`), `GET /api/status`.
-- **Telegram Bot 2-Arah (`server/telegram_bot.py`):**
+- **Telegram Bot 2-Arah (`server/telegram_bot.py` & `server/app.py`):**
   - Whitelist `telegram_chat_ids` (pesan di luar daftar diabaikan), redaksi PIN plaintext pada log.
   - Perintah: `/status`, `/snapshot`, `/unlock`, `/alarm`, `/setpin <6-digit>`.
-  - Notifikasi otomatis + tombol inline (`[Buka Pintu]`, `[Tolak]`, `[Bunyikan Alarm]`, `[Abaikan]`) untuk Bel, Intruder (cooldown `30 detik`), Lockout PIN `3×`, akses berhasil, serta status online/offline ESP32-CAM & ESP32-D.
+  - Syarat notifikasi terkalibrasi anti-spam:
+    - **Intruder (Wajah Asing):** tahan **`1,8 detik`** berturut-turut (`grace gap 0,5 detik`), **diabaikan saat pintu `UNLOCKED`**, cooldown **`30 detik`**, kirim foto + `[Buka Pintu]` / `[Bunyikan Alarm]` / `[Abaikan]`.
+    - **Bel `[BEL]`:** setiap ditekan (tanpa cooldown) kirim foto + `[Buka Pintu]` / `[Tolak]`.
+    - **Salah PIN 3× (Lockout):** kirim foto + `[Matikan Alarm]` (salah PIN 1×/2× hanya masuk Log Dashboard).
+    - **Akses Berhasil:** `Wajah Known` (tahan `3,0 detik`, cooldown `10 detik`, dengan foto), `PIN Benar` (teks), `Remote Unlock` (teks; dari Telegram sendiri cukup 1 pesan konfirmasi tanpa duplikasi).
+    - **Device Offline/Online:** *debounce* **`20 detik`** sebelum lapor Offline; saat `ESP32-CAM` putus dalam mode Single-Radio, digabung menjadi **1 pesan (`ESP32-CAM & ESP32-D`)** saat Offline dan Online.
 
 ### 2.2 Web Dashboard (`web/` → build ke `server/public/`)
 - **Stack:** React 19 + Vite + Tailwind CSS v4 + **HeroUI v3** (`@heroui/react`, `@heroui/styles`) + font `@fontsource-variable/inter`.
@@ -84,15 +89,15 @@ Sistem memisahkan beban akuisisi citra (*Edge Vision*) dari logika pintu, antarm
 - **Onboarding & UART Hardware (`COM9` + `COM10`) — LOLOS:**
   - `ESP32-CAM` (`COM10`, CH340 `1A86:7523`, MAC `44:1d:64:f3:e8:6c`): probe `OV2640` & streaming `VGA 640×480 DRAM` via `wg0` (`9,4 FPS` LAN, `5,2–7,8 FPS` WAN seluler, `drop=0`).
   - `ESP32-D` (`COM9`, `1A86:55D4`, MAC `ec:e3:34:21:4c:7c`): komunikasi serial `UART2 ↔ CAM` teruji dua arah.
-- **Tahap 1 Backend, Web UI & Firmware Compile — LOLOS:**
-  - `server/tests` (`unittest`): **9/9 OK**.
+- **Tahap 1 & 2 Backend, Web UI, Telegram E2E & Firmware Compile — LOLOS:**
+  - `server/tests` (`unittest`): **14/14 OK** (`0.74s`).
   - `web/` (`npm run build` + `npm run test:e2e`): **7/7 passed** (`10.1s`), bundle terdeploy ke `/home/farrel/iot-cctv/public/` (`GET http://100.69.251.58:3300/` → `200`, `/api/health` → `{"ok":true}`).
-  - PlatformIO (`pio run -e esp32d -e esp32cam`): sukses tanpa error.
+  - PlatformIO (`pio run -e esp32d -e esp32cam`): **2/2 sukses** tanpa error.
+  - **Live Hardware & Telegram Web E2E (`COM9` + `COM3` + `fvault`):** `9,4 FPS`, `tx_err=0`, `q_drop=0`, `inc=0`, `ping 3,95–5,71 ms`; `/status`, `/snapshot`, `/unlock`, dan hardware `[BEL]` → `[Buka Pintu]` terverifikasi langsung di bot `Smart Door`.
 
-### 3.2 Langkah Berikutnya (Persiapan Presentasi & Uji Akhir)
-1. **Ganti `ESP32-CAM-MB` baru** (atau pakai adaptor `5V 2A–3A` langsung + elko `470 µF 16V` di `5V`/`GND` kamera), lalu **solder 3 kabel `IO14`, `IO15`, `GND`** ke `ESP32-D` (`GPIO 16/17/GND`).
-2. Setelah daya kamera stabil (`9,4 FPS`), lakukan uji akhir di depan kamera: tahan wajah `Known` `3 detik` → `UNLOCKED` `5 detik` → auto-relock `IDLE`, cek ekspresi `Intruder`, tombol `[BEL]`, serta 3x salah PIN lockout.
-3. *(Opsional)* Isi `telegram_enabled: true`, `telegram_bot_token`, dan `telegram_chat_ids` pada `/home/farrel/iot-cctv/secrets/config.json` di `fvault`, lalu `systemctl --user restart iot-cctv.service`.
+### 3.2 Langkah Berikutnya (Persiapan Casing & Presentasi)
+1. **Rapikan kabel `GND` Pin 8 (`GND/R`):** Lepas/desolder kabel hitam yang tidak terpakai dari Pin 8 `ESP32-CAM` (jangan disambung ke `GND`), lalu pasok kedua board dari **1 powerbank 2-port** (*shared USB ground*) saat perakitan ke casing 3D-print.
+2. **Demo Presentasi:** Pastikan `fvault` (`iot-cctv.service`) aktif, powerbank menyuplai kedua board, lalu demonstrasikan tahan wajah `Known` `3 detik` → `UNLOCKED` `5 detik` → auto-relock `IDLE`, `Intruder` (`1,8 detik`), `[BEL]` → Telegram `[Buka Pintu]`, serta Keypad PIN 6-digit + lockout `3×`.
 
 ### 3.3 Perintah Cepat Developer (PowerShell)
 

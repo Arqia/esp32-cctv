@@ -79,6 +79,8 @@ class Settings:
     telegram_bot_token: str
     telegram_chat_ids: tuple[str, ...]
     intruder_notify_cooldown_sec: float
+    intruder_hold_sec: float
+    device_offline_hold_sec: float
 
 
 def load_settings(base_dir: Path | None = None) -> Settings:
@@ -145,4 +147,6 @@ def load_settings(base_dir: Path | None = None) -> Settings:
         telegram_bot_token=get("telegram_bot_token", ""),
         telegram_chat_ids=chat_ids,
         intruder_notify_cooldown_sec=float(get("intruder_notify_cooldown_sec", "30.0")),
+        intruder_hold_sec=float(get("intruder_hold_sec", "1.8")),
+        device_offline_hold_sec=float(get("device_offline_hold_sec", "20.0")),
     )

@@ -200,6 +200,143 @@ class FaceHoldTracker:
         return "idle", "", 0, False
 
 
+class IntruderHoldTracker:
+    """Trigger Telegram intruder alert only after sustained presence while door is locked."""
+
+    def __init__(self, hold_sec: float = 1.8, grace_sec: float = 0.5, cooldown_sec: float = 30.0) -> None:
+        self.hold_sec = max(0.0, hold_sec)
+        self.grace_sec = max(0.0, grace_sec)
+        self.cooldown_sec = max(0.0, cooldown_sec)
+        self._start_ts: float | None = None
+        self._last_seen_ts: float = 0.0
+        self._last_notify_ts: float = -1e9
+
+    def update(self, is_intruder: bool, door_locked: bool, now: float) -> bool:
+        if not door_locked:
+            self._start_ts = None
+            return False
+        if is_intruder:
+            if (now - self._last_notify_ts) < self.cooldown_sec:
+                self._start_ts = None
+                return False
+            if self._start_ts is None or (now - self._last_seen_ts) > self.grace_sec:
+                self._start_ts = now
+            self._last_seen_ts = now
+            if (now - self._start_ts) >= self.hold_sec:
+                self._last_notify_ts = now
+                self._start_ts = None
+                return True
+            return False
+        if self._start_ts is not None and (now - self._last_seen_ts) > self.grace_sec:
+            self._start_ts = None
+        return False
+
+
+class DeviceStatusTracker:
+    """Debounce device offline alerts and combine Single-Radio CAM+ESP32-D outages."""
+
+    def __init__(self, offline_hold_sec: float = 20.0) -> None:
+        self.offline_hold_sec = max(0.0, offline_hold_sec)
+        self._seen_cam = False
+        self._seen_d = False
+        self._cam_down_since: float | None = None
+        self._d_down_since: float | None = None
+        self._cam_recovered_at: float | None = None
+        self._reported_cam_off = False
+        self._reported_d_off = False
+        self._reported_combined_off = False
+
+    def update(self, cam_now: bool, d_now: bool, now: float) -> list[tuple[str, float, str]]:
+        events: list[tuple[str, float, str]] = []
+        if cam_now:
+            self._seen_cam = True
+            self._cam_down_since = None
+        elif self._seen_cam and self._cam_down_since is None:
+            self._cam_down_since = now
+
+        if d_now:
+            self._seen_d = True
+            self._d_down_since = None
+        elif self._seen_d and self._d_down_since is None:
+            self._d_down_since = now
+
+        cam_down_dur = (now - self._cam_down_since) if (not cam_now and self._cam_down_since is not None) else 0.0
+        d_down_dur = (now - self._d_down_since) if (not d_now and self._d_down_since is not None) else 0.0
+
+        # Offline transitions (debounced)
+        if not cam_now and self._seen_cam and not self._reported_cam_off and cam_down_dur >= self.offline_hold_sec:
+            if self._seen_d and not d_now and not self._reported_d_off:
+                self._reported_cam_off = True
+                self._reported_d_off = True
+                self._reported_combined_off = True
+                self._cam_recovered_at = None
+                events.append((
+                    "ESP32-CAM & ESP32-D Offline",
+                    0.0,
+                    "PERINGATAN: Perangkat Smart Door (ESP32-CAM & ESP32-D) terputus (OFFLINE).",
+                ))
+            else:
+                self._reported_cam_off = True
+                events.append((
+                    "ESP32-CAM Offline",
+                    0.0,
+                    "PERINGATAN: ESP32-CAM terputus (OFFLINE).",
+                ))
+
+        if cam_now and not d_now and self._seen_d and not self._reported_d_off and d_down_dur >= self.offline_hold_sec:
+            self._reported_d_off = True
+            events.append((
+                "ESP32-D Offline",
+                0.0,
+                "PERINGATAN: ESP32-D (Smart Door) terputus (OFFLINE).",
+            ))
+
+        # Online recovery transitions
+        if self._reported_combined_off:
+            if cam_now and d_now:
+                self._reported_combined_off = False
+                self._reported_cam_off = False
+                self._reported_d_off = False
+                self._cam_recovered_at = None
+                events.append((
+                    "ESP32-CAM & ESP32-D Online",
+                    1.0,
+                    "Perangkat Smart Door (ESP32-CAM & ESP32-D) kembali ONLINE.",
+                ))
+            elif cam_now and not d_now:
+                if self._cam_recovered_at is None:
+                    self._cam_recovered_at = now
+                if (now - self._cam_recovered_at) >= self.offline_hold_sec:
+                    self._reported_combined_off = False
+                    self._reported_cam_off = False
+                    self._cam_recovered_at = None
+                    self._reported_d_off = True
+                    events.append((
+                        "ESP32-CAM Online",
+                        1.0,
+                        "Perangkat ESP32-CAM kembali ONLINE (ESP32-D masih OFFLINE).",
+                    ))
+            else:
+                self._cam_recovered_at = None
+        else:
+            if cam_now and self._reported_cam_off:
+                self._reported_cam_off = False
+                events.append((
+                    "ESP32-CAM Online",
+                    1.0,
+                    "Perangkat ESP32-CAM kembali ONLINE.",
+                ))
+            if d_now and self._reported_d_off:
+                self._reported_d_off = False
+                events.append((
+                    "ESP32-D Online",
+                    1.0,
+                    "Perangkat ESP32-D (Smart Door) kembali ONLINE.",
+                ))
+
+        return events
+
+
 def _discover_stun_ip(timeout: float = 2.5) -> str:
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
@@ -300,7 +437,6 @@ def create_app(
         "face_progress_pct": 0,
         "last_face_cmd_ts": 0.0,
         "last_face_cmd_sig": ("idle", "", 0),
-        "last_intruder_tg_ts": 0.0,
         "tunnel_url": "",
         "cooldowns": {},
         "login_failures": defaultdict(list),
@@ -329,6 +465,12 @@ def create_app(
         grace_sec=cfg.face_unlock_grace_sec,
         cooldown_sec=cfg.face_retrigger_cooldown_sec,
     )
+    intruder_tracker = IntruderHoldTracker(
+        hold_sec=cfg.intruder_hold_sec,
+        grace_sec=cfg.face_unlock_grace_sec,
+        cooldown_sec=cfg.intruder_notify_cooldown_sec,
+    )
+    device_tracker = DeviceStatusTracker(offline_hold_sec=cfg.device_offline_hold_sec)
     ingest_stats: dict[str, Any] = {
         "proc_count": 0,
         "dropped": 0,
@@ -426,7 +568,7 @@ def create_app(
         for ws in dead:
             ui_clients.discard(ws)
 
-    def _trigger_unlock(source: str, label: str, log_event: bool = True) -> bool:
+    def _trigger_unlock(source: str, label: str, log_event: bool = True, notify_telegram: bool = True) -> bool:
         d = state["esp32d"]
         d["locked"] = False
         d["unlockRemainingSec"] = cfg.door_unlock_duration_sec
@@ -442,7 +584,8 @@ def create_app(
         if log_event:
             ev_status = "Known" if source == "face" else "RemoteUnlock"
             _submit_event(label, ev_status, 1.0, state["latest_annotated_jpeg"])
-            tg_bot.notify(f"Pintu TERBUKA ({cfg.door_unlock_duration_sec} dtk) — {label} [{source}].")
+            if notify_telegram:
+                tg_bot.notify(f"Pintu TERBUKA ({cfg.door_unlock_duration_sec} dtk) — {label} [{source}].")
         _schedule_broadcast()
         return sent
 
@@ -553,7 +696,7 @@ def create_app(
                 return "Belum ada frame aktif dari ESP32-CAM.", None
             return "Snapshot terbaru dari kamera depan:", snap
         if action == "unlock":
-            _trigger_unlock("telegram", "Remote Telegram", log_event=True)
+            _trigger_unlock("telegram", "Remote Telegram", log_event=True, notify_telegram=False)
             return f"Perintah BUKA PINTU ({cfg.door_unlock_duration_sec} detik) dikirim.", None
         if action == "lock":
             _trigger_lock()
@@ -667,8 +810,11 @@ def create_app(
                 }
             )
 
-        if f_state == "intruder" and (now - float(state["last_intruder_tg_ts"])) >= cfg.intruder_notify_cooldown_sec:
-            state["last_intruder_tg_ts"] = now
+        if intruder_tracker.update(
+            is_intruder=(f_state == "intruder"),
+            door_locked=bool(state["esp32d"]["locked"]),
+            now=now_rx,
+        ):
             tg_bot.notify(
                 "PERINGATAN: Wajah tidak dikenal (Intruder) terdeteksi di depan pintu.",
                 photo_jpeg=annotated,
@@ -768,10 +914,6 @@ def create_app(
             await ingest_frame(jpeg)
 
     async def _device_monitor() -> None:
-        seen_cam = False
-        seen_esp32d = False
-        prev_cam = False
-        prev_esp32d = False
         wake_ip = _parse_wake_ip(cfg.cam_lan_ip)
         last_wake_mono = 0.0
         while True:
@@ -792,26 +934,9 @@ def create_app(
                     except (OSError, asyncio.TimeoutError):
                         pass
             d_now = bool(snap["esp32dOnline"])
-            if cam_now:
-                if seen_cam and not prev_cam:
-                    _submit_event("ESP32-CAM Online", "DeviceStatus", 1.0, None)
-                    tg_bot.notify("Perangkat ESP32-CAM kembali ONLINE.")
-                seen_cam = True
-            elif seen_cam and prev_cam:
-                _submit_event("ESP32-CAM Offline", "DeviceStatus", 0.0, None)
-                tg_bot.notify("PERINGATAN: ESP32-CAM terputus (OFFLINE).")
-
-            if d_now:
-                if seen_esp32d and not prev_esp32d:
-                    _submit_event("ESP32-D Online", "DeviceStatus", 1.0, None)
-                    tg_bot.notify("Perangkat ESP32-D (Smart Door) kembali ONLINE.")
-                seen_esp32d = True
-            elif seen_esp32d and prev_esp32d:
-                _submit_event("ESP32-D Offline", "DeviceStatus", 0.0, None)
-                tg_bot.notify("PERINGATAN: ESP32-D (Smart Door) terputus (OFFLINE).")
-
-            prev_cam = cam_now
-            prev_esp32d = d_now
+            for label, score, msg in device_tracker.update(cam_now, d_now, time.monotonic()):
+                _submit_event(label, "DeviceStatus", score, None)
+                tg_bot.notify(msg)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):

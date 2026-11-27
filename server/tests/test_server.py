@@ -25,7 +25,9 @@ from app import (
     CTRL_KIND_EVENT,
     CTRL_KIND_PIN,
     CTRL_KIND_STATUS,
+    DeviceStatusTracker,
     FaceHoldTracker,
+    IntruderHoldTracker,
     UDP_HDR_STRUCT,
     UdpFrameAssembler,
     _parse_wake_ip,
@@ -385,6 +387,100 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(_parse_wake_ip(" 10.8.0.2 "), "10.8.0.2")
         self.assertEqual(_parse_wake_ip("bad;rm -rf /"), "")
         self.assertEqual(_parse_wake_ip(""), "")
+
+    def test_intruder_hold_tracker_grace_unlocked_and_cooldown(self) -> None:
+        tracker = IntruderHoldTracker(hold_sec=1.8, grace_sec=0.5, cooldown_sec=30.0)
+        self.assertFalse(tracker.update(True, True, 10.0))
+        self.assertFalse(tracker.update(True, True, 10.5))
+        self.assertFalse(tracker.update(True, True, 11.0))
+        # Jeda <= 0.5 detik tidak mereset timer
+        self.assertFalse(tracker.update(False, True, 11.4))
+        self.assertFalse(tracker.update(True, True, 11.5))
+        # Tepat >= 1.8 detik memicu notif sekali
+        self.assertTrue(tracker.update(True, True, 11.85))
+        # Dalam cooldown 30 detik tidak memicu ulang
+        self.assertFalse(tracker.update(True, True, 20.0))
+        # Setelah cooldown selesai, pintu terbuka (door_locked=False) harus mengabaikan & mereset timer
+        self.assertFalse(tracker.update(True, True, 45.0))
+        self.assertFalse(tracker.update(True, True, 45.5))
+        self.assertFalse(tracker.update(True, True, 46.0))
+        self.assertFalse(tracker.update(True, True, 46.5))
+        self.assertFalse(tracker.update(True, False, 46.9))
+        # Setelah pintu terkunci lagi, timer mulai dari 0 lagi
+        self.assertFalse(tracker.update(True, True, 47.0))
+        self.assertFalse(tracker.update(True, True, 47.5))
+        self.assertFalse(tracker.update(True, True, 48.0))
+        self.assertFalse(tracker.update(True, True, 48.5))
+        self.assertTrue(tracker.update(True, True, 48.85))
+
+    def test_device_status_tracker_debounce_and_single_radio_combined(self) -> None:
+        tracker = DeviceStatusTracker(offline_hold_sec=20.0)
+        # Belum pernah online -> jangan lapor offline
+        self.assertEqual(tracker.update(False, False, 0.0), [])
+        # Pertama kali online -> tidak spam notif
+        self.assertEqual(tracker.update(True, True, 5.0), [])
+        # Putus singkat < 20 detik -> tidak lapor offline
+        self.assertEqual(tracker.update(False, False, 10.0), [])
+        self.assertEqual(tracker.update(False, False, 25.0), [])
+        self.assertEqual(tracker.update(True, True, 28.0), [])
+
+        # Putus >= 20 detik dalam mode Single-Radio -> gabung 1 pesan offline & 1 pesan online
+        self.assertEqual(tracker.update(False, False, 30.0), [])
+        self.assertEqual(tracker.update(False, False, 45.0), [])
+        off = tracker.update(False, False, 50.0)
+        self.assertEqual(len(off), 1)
+        self.assertEqual(off[0][0], "ESP32-CAM & ESP32-D Offline")
+        on = tracker.update(True, True, 55.0)
+        self.assertEqual(len(on), 1)
+        self.assertEqual(on[0][0], "ESP32-CAM & ESP32-D Online")
+
+        # Hanya ESP32-D yang putus saat CAM tetap online -> lapor terpisah setelah 20 detik
+        self.assertEqual(tracker.update(True, False, 60.0), [])
+        d_off = tracker.update(True, False, 80.0)
+        self.assertEqual(len(d_off), 1)
+        self.assertEqual(d_off[0][0], "ESP32-D Offline")
+        d_on = tracker.update(True, True, 85.0)
+        self.assertEqual(len(d_on), 1)
+        self.assertEqual(d_on[0][0], "ESP32-D Online")
+
+    def test_telegram_unlock_no_duplicate_notify(self) -> None:
+        notifies: list[str] = []
+        replies: list[str] = []
+
+        def fake_req(method: str, body: bytes, ctype: str, timeout: float) -> dict:
+            if method == "sendMessage":
+                replies.append(body.decode("utf-8", errors="replace"))
+            return {"ok": True, "result": {}}
+
+        with TemporaryDirectory() as tmp:
+            cfg = replace(
+                load_settings(Path(tmp)),
+                udp_port=0,
+                telegram_enabled=False,
+                telegram_bot_token="12345:TEST_TOKEN",
+                telegram_chat_ids=("111222",),
+            )
+            app = create_app(settings=cfg, engine=StubFaceEngine())
+            app.state.telegram.notify = lambda text, photo_jpeg=None, buttons=None: notifies.append(text)
+            app.state.telegram._request_fn = fake_req
+            with TestClient(app) as client:
+                self.assertEqual(client.post("/api/auth/login", json={"pin": cfg.dashboard_pin}).status_code, 200)
+
+                # Unlock dari Web Dashboard harus kirim notif ke Telegram
+                self.assertEqual(client.post("/api/door/unlock").status_code, 200)
+                self.assertEqual(len(notifies), 1)
+
+                # Unlock dari Telegram sendiri hanya mengembalikan balasan langsung, tidak kirim notif ganda
+                self.assertTrue(
+                    app.state.telegram.handle_update({"message": {"chat": {"id": 111222}, "text": "/unlock"}})
+                )
+                self.assertEqual(len(replies), 1)
+                self.assertIn("BUKA PINTU", replies[0])
+                self.assertEqual(len(notifies), 1)
+
+                events = client.get("/api/events").json()["events"]
+                remote_unlocks = [e for e in events if e["status"] == "RemoteUnlock"]
+                self.assertEqual(len(remote_unlocks), 2)
 
 
 

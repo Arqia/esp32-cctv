@@ -135,7 +135,7 @@ stateDiagram-v2
 - **Konfigurasi baru di `secrets/config.json` & `server/config.py`:**
   - `door_pin` (default awal terpisah dari `dashboard_pin`, disimpan sebagai hash di DB/config).
   - `face_unlock_hold_sec` (`3.0`), `face_unlock_grace_sec` (`0.5`), `door_unlock_duration_sec` (`5`), `face_retrigger_cooldown_sec` (`10.0`).
-  - `telegram_enabled`, `telegram_bot_token`, `telegram_chat_ids` (list whitelist), `intruder_notify_cooldown_sec` (`30.0`).
+  - `telegram_enabled`, `telegram_bot_token`, `telegram_chat_ids` (list whitelist), `intruder_hold_sec` (`1.8`), `intruder_notify_cooldown_sec` (`30.0`), `device_offline_hold_sec` (`20.0`).
 - **Endpoint API baru/refactor (`server/app.py`):**
   - Menghapus kontrol `pan`/`tilt`/`mode` (`AUTO`/`MANUAL`).
   - Menambah/memperbarui: `POST /api/door/unlock`, `POST /api/door/lock`, `POST /api/door/alarm`, `POST /api/door/pin`, `POST /api/door/flash`, `POST /api/telegram/test`, serta memperluas `/api/status` dan `/api/events` (kategori event: `Known`, `Intruder`, `Bell`, `PinOk`, `PinLockout`, `RemoteUnlock`, `DeviceStatus`).
@@ -144,11 +144,11 @@ stateDiagram-v2
 - Berjalan sebagai background worker **long-polling** (`getUpdates`) di `fvault` — tidak membuka port masuk baru di `ufw`.
 - **Keamanan:** Semua pesan dan klik *inline button* diabaikan kecuali `chat_id` terdaftar dalam `telegram_chat_ids`. Perintah `/setpin` tidak pernah dicatat plaintext-nya ke log.
 - **5 Event Notifikasi:**
-  1. **Bel ditekan:** kirim snapshot kamera terakhir + tombol `[Buka Pintu]` `[Tolak]`.
-  2. **Wajah Intruder:** kirim snapshot + tombol `[Buka Pintu]` `[Bunyikan Alarm]` `[Abaikan]` *(cooldown `30 detik`)*.
-  3. **Salah PIN 3× (Lockout):** kirim snapshot + peringatan keamanan.
-  4. **Akses berhasil:** kirim ringkasan teks singkat (`Wajah: <Nama>`, `PIN Pintu`, atau `Remote Unlock`).
-  5. **Status perangkat:** notifikasi saat `ESP32-CAM` atau `ESP32-D` terputus (`offline`) maupun tersambung kembali (`online`).
+  1. **Bel ditekan:** kirim snapshot kamera terakhir + tombol `[Buka Pintu]` `[Tolak]` (setiap tekan, tanpa cooldown).
+  2. **Wajah Intruder:** kirim snapshot + tombol `[Buka Pintu]` `[Bunyikan Alarm]` `[Abaikan]` hanya jika bertahan **`1,8 detik`** berturut-turut (`grace gap 0,5 detik`), **diabaikan saat pintu `UNLOCKED`**, dengan cooldown **`30 detik`**.
+  3. **Salah PIN 3× (Lockout):** kirim snapshot + peringatan keamanan + tombol `[Matikan Alarm]` *(salah PIN 1×/2× hanya masuk Log Dashboard)*.
+  4. **Akses berhasil:** `Wajah Known` (foto + teks), `PIN Pintu` (teks), atau `Remote Unlock` (teks; saat dipicu dari Telegram sendiri hanya kirim 1 balasan konfirmasi tanpa notif ganda).
+  5. **Status perangkat:** *debounce* **`20 detik`** sebelum lapor Offline; pada mode Single-Radio, saat `ESP32-CAM` putus digabung menjadi **1 pesan (`ESP32-CAM & ESP32-D`)** untuk Offline maupun Online *(dan lapor terpisah bila hanya `ESP32-D` yang putus saat `CAM` tetap online)*.
 - **Perintah Teks:** `/status`, `/snapshot`, `/unlock`, `/alarm`, `/setpin <6-digit>`.
 
 ### 5.4 Refactor Web Dashboard (`web/`)
@@ -177,7 +177,7 @@ stateDiagram-v2
 
 ---
 
-## 7. Item Terparkir (Menunggu Konfirmasi / Kedatangan Barang)
-1. **Gaya visual wajah robot** di layar `320×240` (opsi: *Cyber-Minimalis ala Vector/EMO*, *Cute Robot dengan mulut*, atau *Retro Pixel*) — diputuskan sebelum implementasi renderer layar pada Tahap 2.
-2. **Verifikasi fisik modul `ILI9341 2,8" Touch`** saat diterima (pin header tersolder/belum, konfirmasi chipset bukan pengganti seperti `ST7789V`, dan tegangan `VCC` 3,3V/5V).
-3. **Kredensial Telegram Bot (`BotFather` token & `chat_id`)** — diisi langsung ke `/home/farrel/iot-cctv/secrets/config.json` saat aktivasi Tahap 1 di `fvault` (tidak pernah masuk Git).
+## 7. Status Penyelesaian Item Terparkir
+1. **Gaya visual wajah robot & layar `ILI9341 2,4"` (`320×240`):** **Selesai** — memakai gaya *EVE 2.5D* (`eve_tft_rle.h`, `tft_ui.cpp`) dengan kontrol penuh di `SPI 16 MHz` + `XPT2046 Touch 2 MHz`.
+2. **Kredensial Telegram Bot (`BotFather` token & `chat_id`):** **Selesai & terverifikasi live** di `/home/farrel/iot-cctv/secrets/config.json` pada `fvault` (tetap di luar Git).
+3. **Catatan Hardware Akhir:** `ESP32-CAM-MB` baru (`COM3`) + `IO14`/`IO15` sudah disolder; tinggal merapikan/melepas kabel hitam dari Pin 8 (`GND/R`) sebelum penutupan casing 3D-print.
