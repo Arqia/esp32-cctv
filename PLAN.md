@@ -2,7 +2,7 @@
 
 Dokumen ini menjadi cetak biru teknis hasil diskusi desain (`/grilling`, 21 November 2026) untuk mengubah proyek `esp32-cctv` dari kamera *Pan-Tilt* berservo menjadi prototipe **Smart Door + CCTV** dengan **ekspresi wajah robot pada layar sentuh `ILI9341 2,8"`**, indikator kunci fisik, dan notifikasi interaktif **Telegram Bot**.
 
-> **Status Dokumen (Diperbarui 27 November 2026):** **Tahap 1 & Tahap 2 selesai dan terverifikasi live** (`ILI9341 2,4"` `320×240` + `XPT2046` + wajah robot EVE 2.5D + keypad PIN 6-digit NVS offline, arsitektur **Single-Radio** bebas interferensi RF dengan kontrol bidirectional `ESP32-D ↔ UART ↔ ESP32-CAM ↔ WireGuard UDP ↔ fvault`, `9,4 FPS` `tx_err=0` `inc=0`, serta auto-wake ARP `cam_lan_ip`). Status sistem aktif & temuan hardware dicatat di [HANDOFF.md](HANDOFF.md).
+> **Status Dokumen (Diperbarui 3 Desember 2026):** **Tahap 1, Tahap 2, & Perakitan Casing 3D selesai dan terverifikasi live** (`ILI9341 2,4"` `320×240` **`TFT_ROTATION=3` 180°** + `XPT2046` NVS `tcal3` + `SPI 10 MHz` + wajah robot EVE 2.5D + keypad PIN 6-digit NVS offline, arsitektur **Single-Radio** bebas interferensi RF dengan kontrol bidirectional `ESP32-D ↔ UART ↔ ESP32-CAM ↔ WireGuard UDP ↔ fvault`, `9,4 FPS` `tx_err=0` `inc=0`, auto-wake ARP `cam_lan_ip`, dan notifikasi Telegram anti-spam `14/14` unit test OK). Status sistem aktif & temuan hardware dicatat di [HANDOFF.md](HANDOFF.md).
 
 ---
 
@@ -169,15 +169,15 @@ stateDiagram-v2
 4. Refactor `src/esp32d/main.cpp`: hapus servo PWM, implementasikan *Door State Machine*, driver **2 LED (`GPIO 26/27`)**, **Buzzer Aktif (`GPIO 32`)**, penyimpanan hash PIN di **NVS**, serta jembatan MQTT/UART baru.
 5. Uji live di `COM9`, `COM10`, `fvault`, Web Dashboard, dan Telegram Bot.
 
-### Tahap 2 — Integrasi Layar Sentuh `ILI9341` & Single-Radio (Selesai 27 November 2026)
-1. Layar `ILI9341 2,4"` (`idD3=0x41009341`, `320×240` Landscape) + `XPT2046` terverifikasi di `SPI_FREQUENCY=16MHz` / `SPI_TOUCH_FREQUENCY=2MHz` dengan Z pre-check (`getTouchRawZ`) dan render top-bar inkremental bebas kedip.
+### Tahap 2 — Integrasi Layar Sentuh `ILI9341`, Single-Radio & Perakitan Casing (Selesai 3 Desember 2026)
+1. Layar `ILI9341 2,4"` (`idD3=0x41009341`, `320×240` Landscape `TFT_ROTATION=3` 180°) + `XPT2046` terverifikasi di `SPI_FREQUENCY=10MHz` / `SPI_TOUCH_FREQUENCY=2MHz` dengan Z pre-check (`getTouchRawZ`), NVS key `tcal3`, dan render top-bar inkremental bebas kedip (`FACE_RENDER_INTERVAL_MS=100`).
 2. Renderer wajah robot EVE 2.5D (`src/esp32d/eve_tft_rle.h`, `tft_ui.h`, `tft_ui.cpp`) + keypad PIN 6-digit NVS + tombol `[BEL]` + layar `INFO` aktif dan terverifikasi live.
 3. Arsitektur **Single-Radio** (Wi-Fi `ESP32-D` dihapus, relay UDP kontrol `EC` + `UART` + auto-wake ARP `cam_lan_ip`) terverifikasi live di `COM9` + `fvault` (`9,4 FPS`, `tx_err=0`, `inc=0`, `Flash`, `Unlock 5s` + auto-relock).
-4. **Catatan Catu Daya Hardware:** `ESP32-CAM` wajib mendapat `5V/GND` impedansi rendah (duduk penuh di `ESP32-CAM-MB` baru dengan `IO14/IO15/GND` disolder di bawah PCB MB, atau jalur `5V/GND` tebal pendek + elko `470 µF 16V` langsung dari adaptor `5V 2A–3A`).
+4. **Catu Daya & Perakitan Casing:** Kedua board dirakit ke casing 3D dengan `ESP32-CAM-MB` baru (`IO14/IO15` disolder di bawah PCB MB, Pin 8 `GND/R` dibiarkan lepas) dan wajib disuplai dari **1 sumber stabil** (powerbank 2-port dengan kabel USB baik; port USB laptop yang tidak stabil terbukti memicu *packet loss* RF).
 
 ---
 
 ## 7. Status Penyelesaian Item Terparkir
-1. **Gaya visual wajah robot & layar `ILI9341 2,4"` (`320×240`):** **Selesai** — memakai gaya *EVE 2.5D* (`eve_tft_rle.h`, `tft_ui.cpp`) dengan kontrol penuh di `SPI 16 MHz` + `XPT2046 Touch 2 MHz`.
+1. **Gaya visual wajah robot & layar `ILI9341 2,4"` (`320×240`):** **Selesai** — memakai gaya *EVE 2.5D* (`eve_tft_rle.h`, `tft_ui.cpp`) dengan `TFT_ROTATION=3` (180°), `SPI 10 MHz`, & `XPT2046 Touch 2 MHz` (`tcal3`).
 2. **Kredensial Telegram Bot (`BotFather` token & `chat_id`):** **Selesai & terverifikasi live** di `/home/farrel/iot-cctv/secrets/config.json` pada `fvault` (tetap di luar Git).
-3. **Catatan Hardware Akhir:** `ESP32-CAM-MB` baru (`COM3`) + `IO14`/`IO15` sudah disolder; tinggal merapikan/melepas kabel hitam dari Pin 8 (`GND/R`) sebelum penutupan casing 3D-print.
+3. **Perakitan Casing 3D:** **Selesai** — kedua board terpasang di casing 3D (`SPI 10 MHz`, rotasi layar 180°, dan catu daya stabil via powerbank).

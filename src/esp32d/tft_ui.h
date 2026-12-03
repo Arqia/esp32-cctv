@@ -6,9 +6,9 @@
 
 #include "eve_tft_rle.h"
 
-// Orientasi layar ILI9341 320x240 Landscape (ubah ke 3 jika panel terpasang terbalik 180 derajat)
+// Orientasi layar ILI9341 320x240 Landscape (1 = normal, 3 = terbalik 180 derajat)
 #ifndef TFT_ROTATION
-#define TFT_ROTATION 1
+#define TFT_ROTATION 3
 #endif
 
 enum class TftScreen : uint8_t {
@@ -201,7 +201,7 @@ private:
   void drawInfoScreen(const TftUiState &state, bool fullRedraw, uint32_t bodyHash, bool btnChanged);
 
   TFT_eSPI tft_;
-  uint16_t calData_[5]{300, 3550, 320, 3450, 7};
+  uint16_t calData_[5]{300, 3550, 320, 3450, (TFT_ROTATION == 3) ? 4 : 7};
   bool calibrated_ = false;
 
   HitRect hitRects_[MAX_HIT_RECTS]{};

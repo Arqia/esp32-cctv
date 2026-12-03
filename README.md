@@ -51,14 +51,14 @@ flowchart LR
 | **LED Terbuka** | `GPIO 27` | LED Hijau / Relay 1-ch | Anoda | Menyala `5 detik` saat `UNLOCKED` |
 | **Buzzer Aktif** | `GPIO 32` | Buzzer (+) | Pin `+` | Beep sentuh, bel, unlock, alarm lockout |
 | **SPI Layar & Touch** | `GPIO 18 / 19 / 23` | `ILI9341` + `XPT2046` | `SCK / MISO / MOSI` | Bus VSPI bersama |
-| **Display Control** | `GPIO 5 / 21 / 22` | `ILI9341` | `CS / DC / RESET` | Panel `320×240` Landscape |
-| **Touch Control** | `GPIO 25` | `XPT2046` | `T_CS` | Touch `2 MHz` + *Z pre-check* |
+| **Display Control** | `GPIO 5 / 21 / 22` | `ILI9341` | `CS / DC / RESET` | Panel `320×240` Landscape (`TFT_ROTATION=3` 180°, `SPI 10 MHz`) |
+| **Touch Control** | `GPIO 25` | `XPT2046` | `T_CS` | Touch `2 MHz` + *Z pre-check* (NVS key `tcal3`) |
 | **Flash Kamera** | — | `ESP32-CAM` | `GPIO 4` | Built-in Flash LED |
 
 > [!WARNING]
 > **Catatan Hardware `ESP32-CAM`:**
 > - Pada sebagian revisi papan `ESP32-CAM`, **Pin 8 di bawah `U0T` adalah `GND/R` (`RESET`/`EN`), bukan `GND`**. Menghubungkan Pin 8 ke `GND` `ESP32-D` akan menahan kamera dalam kondisi reset. Gunakan pin `GND` asli atau catu kedua board dari **1 powerbank 2-port** (*shared USB ground*).
-> - Catu `ESP32-CAM` dengan suplai `5V 2A–3A` impedansi rendah (`ESP32-CAM-MB` + solder `IO14/IO15` di bawah PCB, atau jalur `5V/GND` pendek + elko `470 µF 16V`).
+> - Catu kedua board melalui kabel USB pendek/tebal dari **1 sumber stabil** (`5V 2A–3A` / 1 powerbank 2-port) — port USB laptop yang tidak stabil atau sumber daya terpisah tanpa common `GND` dapat memicu *packet loss* Wi-Fi 2,4 GHz pada `ESP32-CAM`.
 
 ---
 

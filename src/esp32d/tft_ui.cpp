@@ -7,7 +7,7 @@
 
 namespace {
 
-constexpr unsigned long FACE_RENDER_INTERVAL_MS = 33;  // ~30 FPS
+constexpr unsigned long FACE_RENDER_INTERVAL_MS = 100;  // ~10 FPS (hemat duty cycle SPI agar tidak ganggu Wi-Fi 2,4 GHz)
 constexpr unsigned long TOUCH_POLL_INTERVAL_MS = 35;
 constexpr unsigned long TOUCH_DEBOUNCE_MS = 200;
 constexpr uint16_t TOUCH_Z_THRESHOLD = 350;
@@ -219,16 +219,17 @@ uint16_t pickRestFrameMs(TftExpr expr) {
 TftUi::TftUi() : tft_() {}
 
 void TftUi::loadTouchCalibration(Preferences &prefs) {
+  const char *tcalKey = (TFT_ROTATION == 3) ? "tcal3" : "tcal";
   uint16_t stored[5]{};
-  if (prefs.getBytesLength("tcal") == sizeof(stored) &&
-      prefs.getBytes("tcal", stored, sizeof(stored)) == sizeof(stored)) {
+  if (prefs.getBytesLength(tcalKey) == sizeof(stored) &&
+      prefs.getBytes(tcalKey, stored, sizeof(stored)) == sizeof(stored)) {
     memcpy(calData_, stored, sizeof(calData_));
     calibrated_ = true;
-    Serial.printf("[TFT] Kalibrasi sentuh dimuat dari NVS: [%u, %u, %u, %u, %u]\n",
-                  calData_[0], calData_[1], calData_[2], calData_[3], calData_[4]);
+    Serial.printf("[TFT] Kalibrasi sentuh (%s) dimuat dari NVS: [%u, %u, %u, %u, %u]\n",
+                  tcalKey, calData_[0], calData_[1], calData_[2], calData_[3], calData_[4]);
   } else {
     calibrated_ = false;
-    Serial.println("[TFT] Kalibrasi NVS belum ada — memakai preset default (klik INFO -> KALIBRASI)");
+    Serial.printf("[TFT] Kalibrasi NVS (%s) belum ada — memakai preset default (klik INFO -> KALIBRASI)\n", tcalKey);
   }
   tft_.setTouch(calData_);
 }
@@ -282,7 +283,8 @@ void TftUi::runTouchCalibration(Preferences &prefs) {
   delay(400);
 
   tft_.calibrateTouch(calData_, TFT_CYAN, COL_BG, 15);
-  prefs.putBytes("tcal", calData_, sizeof(calData_));
+  const char *tcalKey = (TFT_ROTATION == 3) ? "tcal3" : "tcal";
+  prefs.putBytes(tcalKey, calData_, sizeof(calData_));
   calibrated_ = true;
   tft_.setTouch(calData_);
 

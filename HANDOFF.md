@@ -4,12 +4,12 @@ Dokumen ini berisi rangkuman arsitektur perangkat keras, firmware mikrokontroler
 
 - **Konteks Proyek:** Tugas Akhir Mata Kuliah Mikroprosesor dan Mikrokontroler (IoT *Edge-to-Server Computer Vision*, Smart Door Offline/Online, & Notifikasi Telegram).
 - **Rancangan Lengkap:** Lihat cetak biru arsitektur di [PLAN.md](PLAN.md).
-- **Status Saat Ini (27 November 2026):**
+- **Status Saat Ini (3 Desember 2026):**
   - **Transport & Ceiling Hardware:** `ESP32-CAM` `VGA 640×480 DRAM x1` (`15 MHz XCLK`, `1280B` chunks, `802.11g`) via `WireGuard wg0` (`51820/udp`) + `HMAC-UDP` (`3301/udp`) mencapai batas maksimal stabil **`9,4 FPS`, `tx_err=0`, `q_drop=0`, `inc=0`, `rx_gap_max_ms=125–206 ms`** di LAN (`ping 4,4–13,7 ms`). *(Catatan: `CAMERA_FB_IN_PSRAM` terbukti memicu kontensi DMA/Wi-Fi `errno 12 ENOMEM`.)*
   - **Arsitektur Single-Radio (Final):** Wi-Fi/MQTT di `ESP32-D` dimatikan total (`RAM 8,6%`, `Flash 31,4%`) untuk menghilangkan interferensi RF jarak dekat di dalam casing 3D-print. Seluruh perintah (`unlock`, `lock`, `flash`, `alarm`, `deny`, `face_state`), status, event, dan sinkronisasi PIN NVS berjalan dua arah lewat **`ESP32-D ↔ UART2/UART1 (IO14/IO15/GND) ↔ ESP32-CAM ↔ WireGuard UDP (:3301/:3302, magic 'EC' HMAC-SHA256) ↔ fvault`** (`MqttBridge` tetap dipertahankan sebagai *fallback* sisi server).
-  - **Tahap 2 (`ILI9341 2,4"` + `XPT2046` + Wajah Robot EVE 2.5D):** Terverifikasi live di `COM9` (`idD3=0x41009341`, `SPI 16 MHz`, Touch `2 MHz` + Z pre-check, keypad PIN 6-digit NVS offline, tombol `[BEL]`, dan remote `Flash`/`Unlock 5s` + auto-relock `IDLE`).
+  - **Tahap 2 (`ILI9341 2,4"` + `XPT2046` + Wajah Robot EVE 2.5D):** Terverifikasi live di `COM9` (`idD3=0x41009341`, orientasi **`TFT_ROTATION=3` terbalik 180°** untuk posisi casing dengan kunci NVS sentuh **`tcal3`**, **`SPI 10 MHz`** + interval render **`100 ms`** anti-EMI, Touch `2 MHz` + Z pre-check, keypad PIN 6-digit NVS offline, tombol `[BEL]`, dan remote `Flash`/`Unlock 5s` + auto-relock `IDLE`).
   - **Backend `server/` & Web `web/`:** `server/` aktif di `fvault` (`100.69.251.58:3300`, dilengkapi auto-wake ARP `cam_lan_ip`), lulus **14/14** unit test Python; Web Dashboard HeroUI v3 terdeploy di `/home/farrel/iot-cctv/public/`.
-  - **Status Hardware & E2E Terbaru:** `ESP32-CAM-MB` baru (`COM3`) sudah terpasang dan kabel `IO14`/`IO15` disolder di bawah PCB MB. **Temuan penting pinout:** Pin 8 di bawah `U0T` pada `ESP32-CAM` adalah **`GND/R` (`RESET`/`EN`)**, bukan `GND` — menghubungkannya ke `GND` `ESP32-D` menahan kamera dalam mode reset. Dengan jalur Pin 8 dilepas dan kedua board memakai 1 powerbank 2-port (*shared USB ground*), sistem terverifikasi live **`9,4 FPS`, `ping 3,95–5,71 ms`, `tx_err=0`, `q_drop=0`, `inc=0`**, serta **E2E Telegram Bot aktif** (`/status`, `/snapshot`, `/unlock`, tombol fisik `[BEL]` → foto + `[Buka Pintu]`).
+  - **Status Hardware, Casing & Catu Daya Terbaru:** Rangkaian sudah dirakit ke dalam casing 3D (`badan.stl` & `tutup.stl`) dengan `ESP32-CAM-MB` baru (`IO14`/`IO15` disolder di bawah PCB MB). **Temuan penting:** (1) Pin 8 di bawah `U0T` pada `ESP32-CAM` adalah **`GND/R` (`RESET`/`EN`)**, bukan `GND` — menghubungkannya ke `GND` `ESP32-D` menahan kamera dalam mode reset. (2) Port USB laptop yang tidak stabil / sumber terpisah tanpa common `GND` menyebabkan *packet loss* RF (`inc` naik & `ping` drop meski `ESP32-D` ditahan di `RESET`); dengan kedua board dicatu lewat **1 powerbank 2-port** (*shared USB ground*) + kabel USB yang stabil, koneksi kembali normal (**`9,4 FPS`, `tx_err=0`, `q_drop=0`, `inc=0`**) serta **E2E Telegram Bot aktif** (`/status`, `/snapshot`, `/unlock`, `[BEL]` → foto + `[Buka Pintu]`).
 
 ---
 
@@ -90,14 +90,14 @@ Sistem memisahkan beban akuisisi citra (*Edge Vision*) dari logika pintu, antarm
   - `ESP32-CAM` (`COM10`, CH340 `1A86:7523`, MAC `44:1d:64:f3:e8:6c`): probe `OV2640` & streaming `VGA 640×480 DRAM` via `wg0` (`9,4 FPS` LAN, `5,2–7,8 FPS` WAN seluler, `drop=0`).
   - `ESP32-D` (`COM9`, `1A86:55D4`, MAC `ec:e3:34:21:4c:7c`): komunikasi serial `UART2 ↔ CAM` teruji dua arah.
 - **Tahap 1 & 2 Backend, Web UI, Telegram E2E & Firmware Compile — LOLOS:**
-  - `server/tests` (`unittest`): **14/14 OK** (`0.74s`).
+  - `server/tests` (`unittest`): **14/14 OK** (`0.80s`).
   - `web/` (`npm run build` + `npm run test:e2e`): **7/7 passed** (`10.1s`), bundle terdeploy ke `/home/farrel/iot-cctv/public/` (`GET http://100.69.251.58:3300/` → `200`, `/api/health` → `{"ok":true}`).
-  - PlatformIO (`pio run -e esp32d -e esp32cam`): **2/2 sukses** tanpa error.
+  - PlatformIO (`pio run -e esp32d -e esp32cam`): **2/2 sukses** tanpa error (`esp32d` terpasang dengan `TFT_ROTATION=3`, `tcal3`, `SPI 10 MHz`).
   - **Live Hardware & Telegram Web E2E (`COM9` + `COM3` + `fvault`):** `9,4 FPS`, `tx_err=0`, `q_drop=0`, `inc=0`, `ping 3,95–5,71 ms`; `/status`, `/snapshot`, `/unlock`, dan hardware `[BEL]` → `[Buka Pintu]` terverifikasi langsung di bot `Smart Door`.
 
-### 3.2 Langkah Berikutnya (Persiapan Casing & Presentasi)
-1. **Rapikan kabel `GND` Pin 8 (`GND/R`):** Lepas/desolder kabel hitam yang tidak terpakai dari Pin 8 `ESP32-CAM` (jangan disambung ke `GND`), lalu pasok kedua board dari **1 powerbank 2-port** (*shared USB ground*) saat perakitan ke casing 3D-print.
-2. **Demo Presentasi:** Pastikan `fvault` (`iot-cctv.service`) aktif, powerbank menyuplai kedua board, lalu demonstrasikan tahan wajah `Known` `3 detik` → `UNLOCKED` `5 detik` → auto-relock `IDLE`, `Intruder` (`1,8 detik`), `[BEL]` → Telegram `[Buka Pintu]`, serta Keypad PIN 6-digit + lockout `3×`.
+### 3.2 Langkah Berikutnya (Persiapan Presentasi)
+1. **Kalibrasi Sentuh & Cek Akhir Casing:** Jika koordinat sentuh setelah rotasi `180°` terasa sedikit bergeser di casing, jalankan **`INFO` → `KALIBRASI`** untuk menyimpan ke NVS (`tcal3`). Pastikan kedua kabel micro-USB memakai sumber stabil (**1 powerbank 2-port**), bukan port USB laptop yang longgar/tidak stabil.
+2. **Demo Presentasi:** Pastikan `fvault` (`iot-cctv.service`) aktif dan powerbank menyuplai kedua board, lalu demonstrasikan tahan wajah `Known` `3 detik` → `UNLOCKED` `5 detik` → auto-relock `IDLE`, `Intruder` (`1,8 detik` saat `TERKUNCI`), `[BEL]` → Telegram `[Buka Pintu]`, serta Keypad PIN 6-digit + lockout `3×`.
 
 ### 3.3 Perintah Cepat Developer (PowerShell)
 
